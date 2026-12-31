@@ -1,7 +1,8 @@
 import React from 'react';
-import { KeyRound, RefreshCw, Save, X } from 'lucide-react';
+import { Download, KeyRound, Loader2, RefreshCw, Save, X } from 'lucide-react';
 import type { PlayerConfig } from '../types';
-import { APP_VERSION, GITHUB_REPO, OTA_BUILD } from '../version';
+import { APP_VERSION, GITHUB_REPO, NATIVE_VERSION, OTA_BUILD, type OtaManifest } from '../version';
+import { isAndroidNative } from '../utils/nativeAndroid';
 
 interface SettingsModalProps {
   open: boolean;
@@ -9,6 +10,10 @@ interface SettingsModalProps {
   onClose: () => void;
   onSave: (cfg: PlayerConfig) => void;
   onCheckUpdates: () => Promise<string>;
+  availableUpdate: OtaManifest | null;
+  updatingApp: boolean;
+  updateError: string | null;
+  onUpdateNow: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -17,6 +22,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSave,
   onCheckUpdates,
+  availableUpdate,
+  updatingApp,
+  updateError,
+  onUpdateNow,
 }) => {
   const [draft, setDraft] = React.useState<PlayerConfig>(config);
   const [updateMsg, setUpdateMsg] = React.useState<string | null>(null);
@@ -142,8 +151,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             );
           })}
 
-          <div style={{ background: 'rgba(255,255,255,0.03)', padding: 14, borderRadius: 12, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+          <div style={{ background: 'rgba(255,255,255,0.03)', padding: 14, borderRadius: 12, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <div>
                 <div style={{ fontSize: 13, fontWeight: 600 }}>App Updates (GitHub OTA)</div>
                 <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
@@ -153,7 +162,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <button
                 type="button"
                 className="btn"
-                disabled={checkingUpdates}
+                disabled={checkingUpdates || updatingApp}
                 onClick={async () => {
                   setCheckingUpdates(true);
                   setUpdateMsg(null);
@@ -168,8 +177,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <RefreshCw size={14} /> {checkingUpdates ? 'Checking...' : 'Check for Updates'}
               </button>
             </div>
-            {updateMsg && (
+            {updateMsg && !availableUpdate && (
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{updateMsg}</div>
+            )}
+            {availableUpdate && (
+              <div
+                style={{
+                  background: 'rgba(239, 68, 68, 0.1)',
+                  border: '1px solid rgba(248, 113, 113, 0.4)',
+                  borderRadius: 10,
+                  padding: '10px 12px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: '#fda4af' }}>
+                      New Update Available: v{availableUpdate.version} (Build #{availableUpdate.buildNumber})
+                    </div>
+                    {availableUpdate.notes && (
+                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {availableUpdate.notes}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={updatingApp}
+                    onClick={onUpdateNow}
+                  >
+                    {updatingApp ? (
+                      <>
+                        <Loader2 size={14} /> Downloading...
+                      </>
+                    ) : isAndroidNative() && (availableUpdate.minNativeVersion ?? 1) > NATIVE_VERSION ? (
+                      <>
+                        <Download size={14} /> Update Now (APK)
+                      </>
+                    ) : (
+                      <>
+                        <Download size={14} /> Update Now
+                      </>
+                    )}
+                  </button>
+                </div>
+                {updateError && (
+                  <div style={{ fontSize: 11.5, color: '#fda4af' }}>{updateError}</div>
+                )}
+              </div>
             )}
           </div>
         </div>

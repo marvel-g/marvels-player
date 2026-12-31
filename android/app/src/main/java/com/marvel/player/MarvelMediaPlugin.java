@@ -10,6 +10,7 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.DocumentsContract;
+import android.provider.Settings;
 
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
@@ -28,6 +29,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -171,8 +173,32 @@ public class MarvelMediaPlugin extends Plugin {
 
                 File cacheDir = new File(getContext().getCacheDir(), "ota");
                 if (!cacheDir.exists()) cacheDir.mkdirs();
-                File apkFile = new File(cacheDir, "Marvels-Player-update.apk");
+                File apkFile = new File(cacheDir, "Marvels-Player-v" + buildNumber + ".apk");
+                File[] oldApks = cacheDir.listFiles();
+                if (oldApks != null) {
+                    for (File old : oldApks) {
+                        if (old.isFile() && old.getName().endsWith(".apk") && !old.equals(apkFile)) {
+                            old.delete();
+                        }
+                    }
+                }
                 downloadFile(apkUrl, apkFile);
+
+                if (apkFile.length() < 500_000 || !isZipHeader(apkFile)) {
+                    apkFile.delete();
+                    throw new IOException("Downloaded APK file was incomplete or invalid.");
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getContext().getPackageManager().canRequestPackageInstalls()) {
+                    Intent permIntent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getContext().getPackageName())
+                    );
+                    permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(permIntent);
+                    call.reject("Allow 'Install unknown apps' for Marvel's Player in Android Settings, then tap Update Now again.");
+                    return;
+                }
 
                 Uri apkUri = FileProvider.getUriForFile(
                     getContext(),
@@ -192,6 +218,15 @@ public class MarvelMediaPlugin extends Plugin {
                 call.reject("Update failed: " + e.getMessage());
             }
         }, "MarvelOtaInstaller").start();
+    }
+
+    private static boolean isZipHeader(File file) {
+        byte[] sig = new byte[2];
+        try (FileInputStream fis = new FileInputStream(file)) {
+            return fis.read(sig) == 2 && sig[0] == 'P' && sig[1] == 'K';
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private HttpURLConnection openFollowRedirects(String urlStr) throws IOException {

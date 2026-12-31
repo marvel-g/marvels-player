@@ -191,10 +191,42 @@ export const App: React.FC = () => {
 
   React.useEffect(() => {
     refreshAllSources();
-    const t = window.setTimeout(() => {
-      runUpdateCheck(false);
-    }, 600);
-    return () => window.clearTimeout(t);
+    let cancelled = false;
+    const timers: number[] = [];
+
+    const checkWithRetries = async (attempt: number) => {
+      if (cancelled) return;
+      try {
+        const res = await checkForOtaUpdate();
+        if (cancelled) return;
+        if (res.updateAvailable && res.manifest) {
+          setAvailableUpdate(res.manifest);
+          return;
+        }
+        if (res.manifest) return;
+      } catch {
+        // Retry if local server or network wasn't ready on cold launch
+      }
+      if (attempt < 3) {
+        const delay = attempt === 0 ? 1800 : 4000;
+        timers.push(window.setTimeout(() => checkWithRetries(attempt + 1), delay));
+      }
+    };
+
+    timers.push(window.setTimeout(() => checkWithRetries(0), 500));
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        runUpdateCheck(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      cancelled = true;
+      timers.forEach((id) => window.clearTimeout(id));
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [refreshAllSources, runUpdateCheck]);
 
   const allSources = React.useMemo<MediaSource[]>(() => {
@@ -1577,6 +1609,10 @@ export const App: React.FC = () => {
           saveConfig(next);
         }}
         onCheckUpdates={() => runUpdateCheck(true)}
+        availableUpdate={availableUpdate}
+        updatingApp={updatingApp}
+        updateError={updateError}
+        onUpdateNow={handleUpdateNow}
       />
 
       {/* OTA Update Prompt */}

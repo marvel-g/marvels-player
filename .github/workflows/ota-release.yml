@@ -52,7 +52,19 @@ jobs:
           VITE_APP_VERSION="${VERSION}" VITE_OTA_BUILD="${BUILD_NUM}" npm run build
           (cd dist && zip -r ../ota-bundle.zip .)
 
+      - name: Configure consistent Android signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p ~/.android
+            printf '%s' "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          fi
+
       - name: Sync Capacitor Android & build APK
+        env:
+          OTA_BUILD: ${{ steps.build_ota.outputs.build }}
+          VITE_APP_VERSION: ${{ steps.build_ota.outputs.version }}
         run: |
           npx cap sync android
           chmod +x android/gradlew
@@ -79,7 +91,7 @@ jobs:
             const manifest = {
               version,
               buildNumber,
-              minNativeVersion: 2,
+              minNativeVersion: 3,
               notes: process.env.NOTES,
               publishedAt: new Date().toISOString(),
               bundleUrl: `https://github.com/${repo}/releases/download/v${version}/ota-bundle.zip`,
