@@ -8,6 +8,10 @@ export interface MarvelMediaPluginInterface {
     applied: boolean;
     orientation?: string;
   }>;
+  setFullscreen(options: { enabled: boolean }): Promise<{
+    applied: boolean;
+    enabled: boolean;
+  }>;
   authorizeGoogleDrive(options?: { silent?: boolean; staleToken?: string }): Promise<{
     accessToken: string;
     expiresAt: number;
@@ -53,5 +57,15 @@ export async function applyAppOrientation(orientation: 'auto' | 'landscape' | 'p
     }
   } catch {
     // Web browsers outside fullscreen ignore screen.orientation.lock
+  }
+}
+
+export async function applyNativeFullscreen(enabled: boolean): Promise<boolean> {
+  if (!isAndroidNative()) return false;
+  try {
+    const res = await MarvelMedia.setFullscreen({ enabled });
+    return Boolean(res?.applied);
+  } catch {
+    return false;
   }
 }

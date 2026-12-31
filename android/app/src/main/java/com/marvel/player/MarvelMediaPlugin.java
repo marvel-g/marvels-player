@@ -12,6 +12,10 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+import android.webkit.WebView;
 
 import androidx.activity.result.ActivityResult;
 import androidx.activity.result.ActivityResultLauncher;
@@ -20,11 +24,17 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.WebViewListener;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.google.android.gms.auth.api.identity.AuthorizationRequest;
@@ -73,6 +83,7 @@ public class MarvelMediaPlugin extends Plugin {
     public void load() {
         super.load();
         instance = this;
+        installSafeAreaInsetsListener();
         if (getActivity() != null) {
             oauthLauncher = getActivity().getActivityResultRegistry().register(
                 "marvel_gdrive_oauth",
@@ -554,6 +565,122 @@ public class MarvelMediaPlugin extends Plugin {
             JSObject ret = new JSObject();
             ret.put("applied", true);
             ret.put("orientation", orientation);
+            call.resolve(ret);
+        });
+    }
+
+    private static volatile boolean immersiveFullscreen = false;
+
+    public static void applyEdgeToEdgeCutout(Activity activity) {
+        if (activity == null) return;
+        Window window = activity.getWindow();
+        if (window == null) return;
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            window.setAttributes(lp);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+        View decor = window.getDecorView();
+        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decor);
+        controller.setAppearanceLightStatusBars(false);
+        controller.setAppearanceLightNavigationBars(false);
+    }
+
+    public static void reapplySystemBarState(Activity activity) {
+        if (activity == null) return;
+        activity.runOnUiThread(() -> applyImmersiveFullscreen(activity, immersiveFullscreen));
+    }
+
+    public static void applyImmersiveFullscreen(Activity activity, boolean enabled) {
+        if (activity == null) return;
+        Window window = activity.getWindow();
+        if (window == null) return;
+        applyEdgeToEdgeCutout(activity);
+        View decor = window.getDecorView();
+        decor.setPadding(0, 0, 0, decor.getPaddingBottom());
+        WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decor);
+        controller.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        controller.setAppearanceLightStatusBars(false);
+        controller.setAppearanceLightNavigationBars(false);
+        if (enabled) {
+            controller.hide(WindowInsetsCompat.Type.systemBars());
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars());
+        }
+        ViewCompat.requestApplyInsets(decor);
+    }
+
+    private void installSafeAreaInsetsListener() {
+        Activity activity = getActivity();
+        if (activity == null || activity.getWindow() == null) return;
+        View decor = activity.getWindow().getDecorView();
+        applyEdgeToEdgeCutout(activity);
+        ViewCompat.setOnApplyWindowInsetsListener(decor, (v, insets) -> {
+            Insets imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime());
+            boolean keyboardVisible = insets.isVisible(WindowInsetsCompat.Type.ime());
+            v.setPadding(0, 0, 0, keyboardVisible ? imeInsets.bottom : 0);
+
+            Insets safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            float density = activity.getResources().getDisplayMetrics().density;
+            if (density <= 0f) density = 1f;
+            int top = (int) Math.ceil(safe.top / density);
+            int right = (int) Math.ceil(safe.right / density);
+            int bottom = (int) Math.ceil(safe.bottom / density);
+            int left = (int) Math.ceil(safe.left / density);
+
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                final String script = String.format(
+                    java.util.Locale.US,
+                    "try{var s=document.documentElement.style;" +
+                    "s.setProperty('--safe-area-inset-top','%dpx');" +
+                    "s.setProperty('--safe-area-inset-right','%dpx');" +
+                    "s.setProperty('--safe-area-inset-bottom','%dpx');" +
+                    "s.setProperty('--safe-area-inset-left','%dpx');" +
+                    "}catch(e){}",
+                    top, right, bottom, left
+                );
+                getBridge().executeOnMainThread(() -> {
+                    if (getBridge() != null && getBridge().getWebView() != null) {
+                        getBridge().getWebView().evaluateJavascript(script, null);
+                    }
+                });
+            }
+            return insets;
+        });
+        if (getBridge() != null) {
+            getBridge().addWebViewListener(new WebViewListener() {
+                @Override
+                public void onPageCommitVisible(WebView view, String url) {
+                    super.onPageCommitVisible(view, url);
+                    ViewCompat.requestApplyInsets(decor);
+                }
+            });
+        }
+        ViewCompat.requestApplyInsets(decor);
+    }
+
+    @PluginMethod
+    public void setFullscreen(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        immersiveFullscreen = enabled;
+        Activity activity = getActivity();
+        if (activity == null) {
+            JSObject ret = new JSObject();
+            ret.put("applied", false);
+            ret.put("enabled", enabled);
+            call.resolve(ret);
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            applyImmersiveFullscreen(activity, enabled);
+            JSObject ret = new JSObject();
+            ret.put("applied", true);
+            ret.put("enabled", enabled);
             call.resolve(ret);
         });
     }

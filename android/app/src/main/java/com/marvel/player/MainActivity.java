@@ -1,5 +1,6 @@
 package com.marvel.player;
 
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -16,6 +17,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(MarvelMediaPlugin.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        MarvelMediaPlugin.applyEdgeToEdgeCutout(this);
 
         localMediaServer = new LocalMediaServer(this);
         localMediaServer.start();
@@ -51,6 +53,20 @@ public class MainActivity extends BridgeActivity {
             }
         };
         getOnBackPressedDispatcher().addCallback(this, backCallback);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            MarvelMediaPlugin.reapplySystemBarState(this);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        MarvelMediaPlugin.reapplySystemBarState(this);
     }
 
     @Override

@@ -579,6 +579,9 @@ export const App: React.FC = () => {
         setSidebarOpen(false);
         return true;
       }
+      if ((window as unknown as { __marvelExitFullscreen?: () => boolean }).__marvelExitFullscreen?.()) {
+        return true;
+      }
       if (showFullStagePlayer) {
         setPlayerViewMode('mini');
         return true;

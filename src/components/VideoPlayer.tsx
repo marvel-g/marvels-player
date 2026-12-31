@@ -41,7 +41,7 @@ import type {
   WatchProgress,
 } from '../types';
 import { decorateStreamUrl, searchWebSubtitles } from '../utils/api';
-import { applyAppOrientation } from '../utils/nativeAndroid';
+import { applyAppOrientation, applyNativeFullscreen, isAndroidNative } from '../utils/nativeAndroid';
 import {
   loadAudioSettings,
   loadBookmarksMap,
@@ -149,6 +149,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [bufferedEnd, setBufferedEnd] = React.useState(0);
   const [playbackRate, setPlaybackRate] = React.useState(1);
   const [isFullscreen, setIsFullscreen] = React.useState(false);
+  const isFullscreenRef = React.useRef(false);
+  isFullscreenRef.current = isFullscreen;
   const [controlsVisible, setControlsVisible] = React.useState(true);
   const [activeDrawer, setActiveDrawer] = React.useState<ActiveDrawer>(null);
 
@@ -579,11 +581,55 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     bumpControls();
   }, [isPlaying, activeDrawer, bumpControls]);
 
-  // Fullscreen listener
+  // Fullscreen listener & native Android immersive bar management
   React.useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onFsChange = () => {
+      const domFs = Boolean(document.fullscreenElement);
+      setIsFullscreen(domFs);
+      if (!domFs && isAndroidNative()) {
+        applyNativeFullscreen(false);
+      }
+    };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  React.useEffect(() => {
+    if (viewMode === 'mini' && isFullscreen) {
+      setIsFullscreen(false);
+      if (isAndroidNative()) {
+        applyNativeFullscreen(false);
+      }
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+  }, [viewMode, isFullscreen]);
+
+  React.useEffect(() => {
+    if (!isFullscreen) return;
+    const exitHandler = (): boolean => {
+      setIsFullscreen(false);
+      if (isAndroidNative()) {
+        applyNativeFullscreen(false);
+      }
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+      return true;
+    };
+    (window as unknown as { __marvelExitFullscreen?: () => boolean }).__marvelExitFullscreen = exitHandler;
+    return () => {
+      delete (window as unknown as { __marvelExitFullscreen?: () => boolean }).__marvelExitFullscreen;
+    };
+  }, [isFullscreen]);
+
+  React.useEffect(() => {
+    return () => {
+      if (isAndroidNative()) {
+        applyNativeFullscreen(false);
+      }
+    };
   }, []);
 
   // Track viewport orientation & apply preferred screen orientation in Stage/Theater mode
@@ -751,10 +797,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const toggleFullscreen = React.useCallback(async () => {
     const el = containerRef.current;
     if (!el) return;
-    if (document.fullscreenElement) {
+    const next = !isFullscreenRef.current;
+    setIsFullscreen(next);
+    if (isAndroidNative()) {
+      await applyNativeFullscreen(next);
+      if (!next && document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+    if (next) {
+      if (!document.fullscreenElement) {
+        await el.requestFullscreen().catch(() => {});
+      }
+    } else if (document.fullscreenElement) {
       await document.exitFullscreen().catch(() => {});
-    } else {
-      await el.requestFullscreen().catch(() => {});
     }
   }, []);
 
@@ -1106,18 +1163,33 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               boxShadow: '0 24px 60px rgba(0, 0, 0, 0.8)',
               zIndex: 90,
             }
-          : {
-              position: 'relative',
-              width: '100%',
-              height: viewMode === 'theater' ? '100%' : '100%',
-              background: '#050609',
-              overflow: 'hidden',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              userSelect: 'none',
-              touchAction: 'manipulation',
-            }
+          : isFullscreen
+            ? {
+                position: 'fixed',
+                inset: 0,
+                width: '100vw',
+                height: '100vh',
+                background: '#000',
+                overflow: 'hidden',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                userSelect: 'none',
+                touchAction: 'manipulation',
+                zIndex: 150,
+              }
+            : {
+                position: 'relative',
+                width: '100%',
+                height: viewMode === 'theater' ? '100%' : '100%',
+                background: '#050609',
+                overflow: 'hidden',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                userSelect: 'none',
+                touchAction: 'manipulation',
+              }
       }
     >
       {/* Ambient Cinema Glow */}
@@ -1885,7 +1957,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               top: 0,
               left: 0,
               right: 0,
-              padding: '14px 18px 28px',
+              padding: isFullscreen
+                ? 'max(14px, var(--safe-area-inset-top, env(safe-area-inset-top, 0px))) max(18px, var(--safe-area-inset-right, env(safe-area-inset-right, 0px))) 28px max(18px, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)))'
+                : '14px 18px 28px',
               background: 'linear-gradient(180deg, rgba(6,7,11,0.88) 0%, transparent 100%)',
               display: 'flex',
               alignItems: 'center',
@@ -2057,7 +2131,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               bottom: 0,
               left: 0,
               right: 0,
-              padding: '32px 18px 14px',
+              padding: isFullscreen
+                ? '32px max(18px, var(--safe-area-inset-right, env(safe-area-inset-right, 0px))) max(14px, var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px))) max(18px, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)))'
+                : '32px 18px 14px',
               background: 'linear-gradient(0deg, rgba(6,7,11,0.94) 0%, rgba(6,7,11,0.58) 65%, transparent 100%)',
               opacity: controlsVisible || !isPlaying || activeDrawer ? 1 : 0,
               pointerEvents: controlsVisible || !isPlaying || activeDrawer ? 'auto' : 'none',
