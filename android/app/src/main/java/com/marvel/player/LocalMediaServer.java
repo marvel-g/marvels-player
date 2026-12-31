@@ -60,7 +60,9 @@ public class LocalMediaServer {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private static final Set<String> VIDEO_EXTS = new HashSet<>(Arrays.asList(
-        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".m3u8", ".ogv", ".3gp", ".mpg", ".mpeg", ".mts", ".m2ts", ".vob", ".divx"
+        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".m3u8", ".mpd",
+        ".ogv", ".ogm", ".3gp", ".3g2", ".mpg", ".mpeg", ".mts", ".m2ts", ".vob", ".divx", ".xvid",
+        ".rmvb", ".rm", ".asf", ".f4v", ".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma"
     ));
     private static final Set<String> SUBTITLE_EXTS = new HashSet<>(Arrays.asList(
         ".vtt", ".srt", ".ass", ".ssa"
@@ -636,6 +638,22 @@ public class LocalMediaServer {
                     sub.put("url", "/api/local/subtitle?path=" + urlEncode(fullPath));
                     sub.put("format", ".vtt".equals(ext) ? "vtt" : ".ass".equals(ext) || ".ssa".equals(ext) ? "ass" : "srt");
                     subs.add(sub);
+                } else {
+                    String ext = getExtension(name);
+                    JSONObject e = new JSONObject();
+                    e.put("id", "local:" + fullPath);
+                    e.put("sourceId", sourceId);
+                    e.put("sourceKind", "local-path");
+                    e.put("name", name);
+                    e.put("kind", "other");
+                    e.put("path", fullPath);
+                    e.put("parentPath", dir.getAbsolutePath());
+                    e.put("size", f.length());
+                    e.put("modifiedAt", f.lastModified());
+                    e.put("extension", ext);
+                    e.put("mimeType", getMimeType(name, "application/octet-stream"));
+                    e.put("streamUrl", "/api/local/stream?path=" + urlEncode(fullPath));
+                    videos.add(e);
                 }
             }
         }
@@ -722,12 +740,55 @@ public class LocalMediaServer {
                         sub.put("url", "/api/local/subtitle?path=" + urlEncode(childUriStr));
                         sub.put("format", ".vtt".equals(ext) ? "vtt" : ".ass".equals(ext) || ".ssa".equals(ext) ? "ass" : "srt");
                         subs.add(sub);
+                    } else {
+                        String ext = getExtension(name);
+                        JSONObject e = new JSONObject();
+                        e.put("id", "local:" + childUriStr);
+                        e.put("sourceId", sourceId);
+                        e.put("sourceKind", "local-path");
+                        e.put("name", name);
+                        e.put("kind", "other");
+                        e.put("path", childUriStr);
+                        e.put("parentPath", treeOrDocUriStr);
+                        e.put("size", size);
+                        e.put("modifiedAt", modified);
+                        e.put("extension", ext);
+                        e.put("mimeType", mime != null ? mime : getMimeType(name, "application/octet-stream"));
+                        e.put("streamUrl", "/api/local/stream?path=" + urlEncode(childUriStr));
+                        videos.add(e);
                     }
                 }
             }
         }
 
         sendOrganizedDirectory(treeOrDocUriStr, folders, videos, subs, out);
+    }
+
+    private static int naturalCompareNames(String a, String b) {
+        int ia = 0, ib = 0;
+        int la = a.length(), lb = b.length();
+        while (ia < la && ib < lb) {
+            char ca = a.charAt(ia), cb = b.charAt(ib);
+            if (Character.isDigit(ca) && Character.isDigit(cb)) {
+                while (ia < la && a.charAt(ia) == '0') ia++;
+                while (ib < lb && b.charAt(ib) == '0') ib++;
+                int startA = ia, startB = ib;
+                while (ia < la && Character.isDigit(a.charAt(ia))) ia++;
+                while (ib < lb && Character.isDigit(b.charAt(ib))) ib++;
+                int lenA = ia - startA, lenB = ib - startB;
+                if (lenA != lenB) return Integer.compare(lenA, lenB);
+                for (int k = 0; k < lenA; k++) {
+                    char da = a.charAt(startA + k), db = b.charAt(startB + k);
+                    if (da != db) return Character.compare(da, db);
+                }
+            } else {
+                int diff = Character.compare(Character.toLowerCase(ca), Character.toLowerCase(cb));
+                if (diff != 0) return diff;
+                ia++;
+                ib++;
+            }
+        }
+        return Integer.compare(la - ia, lb - ib);
     }
 
     private void sendOrganizedDirectory(
@@ -737,13 +798,18 @@ public class LocalMediaServer {
         List<JSONObject> subs,
         OutputStream out
     ) throws Exception {
-        Collections.sort(folders, (a, b) -> a.optString("name").compareToIgnoreCase(b.optString("name")));
-        Collections.sort(videos, (a, b) -> a.optString("name").compareToIgnoreCase(b.optString("name")));
+        Collections.sort(folders, (a, b) -> naturalCompareNames(a.optString("name"), b.optString("name")));
+        Collections.sort(videos, (a, b) -> {
+            String ka = a.optString("kind", "video"), kb = b.optString("kind", "video");
+            if (!ka.equals(kb)) return "video".equals(ka) ? -1 : 1;
+            return naturalCompareNames(a.optString("name"), b.optString("name"));
+        });
 
         JSONArray allSubsArr = new JSONArray();
         for (JSONObject s : subs) allSubsArr.put(s);
 
         for (JSONObject v : videos) {
+            if (!"video".equals(v.optString("kind"))) continue;
             String base = getBaseName(v.optString("name")).toLowerCase(Locale.US);
             JSONArray matched = new JSONArray();
             for (JSONObject s : subs) {
@@ -1146,7 +1212,7 @@ public class LocalMediaServer {
 
             // Strategy 2: Fetch embeddedfolderview when Strategy 1 found no entries OR hit Drive's 50-item _DRIVE_ivd cap
             int ivdCount = folders.size() + videos.size() + subs.size();
-            if (ivdCount == 0 || seenIds.size() >= 45) {
+            if (ivdCount == 0 || seenIds.size() >= 40) {
                 String embeddedUrl = "https://drive.google.com/embeddedfolderview?id=" + urlEncode(folderId) +
                     (resourceKey.isEmpty() ? "" : "&resourcekey=" + urlEncode(resourceKey)) + "#list";
                 HttpURLConnection conn = openConn(embeddedUrl, "", null);
@@ -1175,14 +1241,18 @@ public class LocalMediaServer {
             }
         }
 
-        java.util.Comparator<JSONObject> byName = (a, b) ->
-            a.optString("name", "").compareToIgnoreCase(b.optString("name", ""));
-        folders.sort(byName);
+        java.util.Comparator<JSONObject> byName = (a, b) -> {
+            String ka = a.optString("kind", "video"), kb = b.optString("kind", "video");
+            if (!ka.equals(kb)) return "video".equals(ka) ? -1 : 1;
+            return naturalCompareNames(a.optString("name", ""), b.optString("name", ""));
+        };
+        folders.sort((a, b) -> naturalCompareNames(a.optString("name", ""), b.optString("name", "")));
         videos.sort(byName);
 
         JSONArray allSubs = new JSONArray();
         for (JSONObject s : subs) allSubs.put(s);
         for (JSONObject v : videos) {
+            if (!"video".equals(v.optString("kind"))) continue;
             String base = getBaseName(v.optString("name")).toLowerCase(Locale.US);
             JSONArray matched = new JSONArray();
             for (JSONObject s : subs) {
@@ -1369,9 +1439,8 @@ public class LocalMediaServer {
         List<JSONObject> subs
     ) throws Exception {
         boolean isFolder = "application/vnd.google-apps.folder".equals(mimeType);
-        boolean isVid = !isFolder && (isVideoFilename(name) || (mimeType != null && mimeType.startsWith("video/")));
+        boolean isVid = !isFolder && (isVideoFilename(name) || (mimeType != null && (mimeType.startsWith("video/") || mimeType.startsWith("audio/"))));
         boolean isSub = !isFolder && isSubtitleFilename(name);
-        if (!isFolder && !isVid && !isSub) return;
 
         if (isSub) {
             String ext = getExtension(name);
@@ -1390,7 +1459,7 @@ public class LocalMediaServer {
         e.put("sourceId", sourceId);
         e.put("sourceKind", "gdrive");
         e.put("name", name);
-        e.put("kind", isFolder ? "folder" : "video");
+        e.put("kind", isFolder ? "folder" : isVid ? "video" : "other");
         e.put("path", itemId);
         e.put("parentPath", parentId);
         if (!sizeStr.isEmpty()) {
@@ -1404,7 +1473,7 @@ public class LocalMediaServer {
             folders.add(e);
         } else {
             e.put("extension", getExtension(name));
-            e.put("mimeType", mimeType != null && !mimeType.isEmpty() ? mimeType : getMimeType(name, "video/mp4"));
+            e.put("mimeType", mimeType != null && !mimeType.isEmpty() ? mimeType : getMimeType(name, isVid ? "video/mp4" : "application/octet-stream"));
             e.put("streamUrl", "/api/gdrive/stream/" + urlEncode(itemId) + "?name=" + urlEncode(name));
             videos.add(e);
         }
@@ -1632,6 +1701,20 @@ public class LocalMediaServer {
                 s.put("url", "/api/url/subtitle?url=" + urlEncode(href));
                 s.put("format", ".vtt".equals(ext) ? "vtt" : ".ass".equals(ext) || ".ssa".equals(ext) ? "ass" : "srt");
                 subs.add(s);
+            } else if (!pathName.isEmpty()) {
+                String ext = getExtension(pathName);
+                JSONObject v = new JSONObject();
+                v.put("id", "url:" + href);
+                v.put("sourceId", sourceId);
+                v.put("sourceKind", "url");
+                v.put("name", pathName);
+                v.put("kind", "other");
+                v.put("path", href);
+                v.put("parentPath", targetUrl);
+                v.put("extension", ext);
+                v.put("mimeType", getMimeType(pathName, "application/octet-stream"));
+                v.put("streamUrl", "/api/url/stream?url=" + urlEncode(href));
+                videos.add(v);
             }
         }
         sendOrganizedDirectory(targetUrl, folders, videos, subs, out);

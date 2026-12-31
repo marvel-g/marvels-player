@@ -191,7 +191,7 @@ async function listDriveFolderViaApi(
     const data = (await resp.json()) as { nextPageToken?: string; files?: DriveApiFile[] };
     if (data.files) allFiles.push(...data.files);
     pageToken = data.nextPageToken;
-  } while (pageToken && allFiles.length < 3000);
+  } while (pageToken);
 
   return organizeDriveEntries(
     sourceId,
@@ -219,11 +219,11 @@ function mapDriveApiFileToEntry(sourceId: string, parentId: string, f: DriveApiF
     mimeType: f.mimeType,
     extension: ext,
     thumbnailUrl: f.thumbnailLink,
-    streamUrl: isVid
-      ? `/api/gdrive/stream/${encodeURIComponent(f.id)}?name=${encodeURIComponent(f.name)}`
+    streamUrl: isFolder
+      ? undefined
       : isSub
         ? `/api/gdrive/subtitle/${encodeURIComponent(f.id)}?name=${encodeURIComponent(f.name)}`
-        : undefined,
+        : `/api/gdrive/stream/${encodeURIComponent(f.id)}?name=${encodeURIComponent(f.name)}`,
   };
 }
 
@@ -272,23 +272,22 @@ async function listDriveFolderPublic(
             const isFolder = mimeType === 'application/vnd.google-apps.folder';
             const isVid = !isFolder && isVideoFile(name, mimeType);
             const isSub = !isFolder && isSubtitleFile(name, mimeType);
-            if (!isFolder && !isVid && !isSub) continue;
             parsedEntries.push({
               id: `gdrive:${itemId}`,
               sourceId,
               sourceKind: 'gdrive',
               name,
-              kind: isFolder ? 'folder' : isVid ? 'video' : 'subtitle',
+              kind: isFolder ? 'folder' : isVid ? 'video' : isSub ? 'subtitle' : 'other',
               path: itemId,
               parentPath: folderId,
               size: sizeNum,
               extension: getExtension(name),
               mimeType: mimeType || (isFolder ? 'application/vnd.google-apps.folder' : getMimeType(name)),
-              streamUrl: isVid
-                ? `/api/gdrive/stream/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`
+              streamUrl: isFolder
+                ? undefined
                 : isSub
                   ? `/api/gdrive/subtitle/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`
-                  : undefined,
+                  : `/api/gdrive/stream/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`,
             });
           }
         }
@@ -299,7 +298,7 @@ async function listDriveFolderPublic(
   }
 
   // Strategy 2: Parse embeddedfolderview (loads ALL items, bypassing Drive's 50-item _DRIVE_ivd SSR cap)
-  if (parsedEntries.length === 0 || seenIds.size >= 45) {
+  if (parsedEntries.length === 0 || seenIds.size >= 40) {
     const embeddedUrl = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}${
       resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : ''
     }#list`;
@@ -374,7 +373,6 @@ async function listDriveFolderPublic(
 
       const isVid = !isFolder && (isVideoFile(name, iconMime) || isVideoHint);
       const isSub = !isFolder && isSubtitleFile(name);
-      if (!isFolder && !isVid && !isSub) continue;
       seenIds.add(itemId);
 
       parsedEntries.push({
@@ -382,7 +380,7 @@ async function listDriveFolderPublic(
         sourceId,
         sourceKind: 'gdrive',
         name,
-        kind: isFolder ? 'folder' : isVid ? 'video' : 'subtitle',
+        kind: isFolder ? 'folder' : isVid ? 'video' : isSub ? 'subtitle' : 'other',
         path: itemId,
         parentPath: folderId,
         extension: getExtension(name),
@@ -390,11 +388,11 @@ async function listDriveFolderPublic(
           ? 'application/vnd.google-apps.folder'
           : iconMime || getMimeType(name, isVideoHint ? 'video/mp4' : 'application/octet-stream'),
         thumbnailUrl: thumb || undefined,
-        streamUrl: isVid
-          ? `/api/gdrive/stream/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`
+        streamUrl: isFolder
+          ? undefined
           : isSub
             ? `/api/gdrive/subtitle/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`
-            : undefined,
+            : `/api/gdrive/stream/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`,
       });
     }
 
@@ -423,11 +421,11 @@ async function listDriveFolderPublic(
           parentPath: folderId,
           extension: getExtension(name),
           mimeType: isFolder ? 'application/vnd.google-apps.folder' : getMimeType(name),
-          streamUrl: isVid
-            ? `/api/gdrive/stream/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`
+          streamUrl: isFolder
+            ? undefined
             : isSub
               ? `/api/gdrive/subtitle/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`
-              : undefined,
+              : `/api/gdrive/stream/${encodeURIComponent(itemId)}?name=${encodeURIComponent(name)}`,
         });
       }
     }
@@ -471,6 +469,7 @@ function organizeDriveEntries(
 ): { entries: MediaEntry[]; subtitles: SubtitleTrackInfo[] } {
   const folders = rawEntries.filter((e) => e.kind === 'folder');
   const videos = rawEntries.filter((e) => e.kind === 'video');
+  const others = rawEntries.filter((e) => e.kind === 'other');
   const subtitleEntries = rawEntries.filter((e) => e.kind === 'subtitle');
 
   const folderSubtitles: SubtitleTrackInfo[] = subtitleEntries.map((sub) => {
@@ -496,9 +495,10 @@ function organizeDriveEntries(
     a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
   folders.sort(naturalSort);
   videos.sort(naturalSort);
+  others.sort(naturalSort);
 
   return {
-    entries: [...folders, ...videos],
+    entries: [...folders, ...videos, ...others],
     subtitles: folderSubtitles,
   };
 }

@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Clock,
   Cloud,
+  File as FileIcon,
   FileVideo,
   Folder,
   FolderPlus,
@@ -423,7 +424,12 @@ export const App: React.FC = () => {
     });
 
     return [...filtered].sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
+      if (a.kind !== b.kind) {
+        if (a.kind === 'folder') return -1;
+        if (b.kind === 'folder') return 1;
+        if (a.kind === 'video') return -1;
+        if (b.kind === 'video') return 1;
+      }
       if (sortBy === 'size') return (b.size || 0) - (a.size || 0);
       if (sortBy === 'date') return (b.modifiedAt || 0) - (a.modifiedAt || 0);
       return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
@@ -1195,9 +1201,14 @@ export const App: React.FC = () => {
                           style={{ padding: '5px 11px', fontSize: 12, textTransform: 'capitalize' }}
                           onClick={() => setFilterKind(f)}
                         >
-                          {f === 'all' ? 'All Items' : f === 'folder' ? 'Folders' : f === 'video' ? 'Videos' : 'Unwatched'}
+                          {f === 'all' ? `All Files (${entries.length})` : f === 'folder' ? 'Folders' : f === 'video' ? 'Videos' : 'Unwatched'}
                         </button>
                       ))}
+                      {displayedEntries.length !== entries.length && (
+                        <span className="badge" style={{ marginLeft: 4 }}>
+                          Showing {displayedEntries.length}
+                        </span>
+                      )}
                       {folderSubtitles.length > 0 && (
                         <span className="badge badge-cyan" style={{ marginLeft: 4 }}>
                           <Subtitles size={12} /> {folderSubtitles.length} Subtitles in folder
@@ -1337,6 +1348,8 @@ export const App: React.FC = () => {
                                   alt={item.name}
                                   style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.78 }}
                                 />
+                              ) : item.kind === 'other' ? (
+                                <FileIcon size={30} color="rgba(203, 213, 225, 0.72)" />
                               ) : (
                                 <FileVideo size={32} color="rgba(252, 165, 165, 0.72)" />
                               )}
@@ -1351,7 +1364,7 @@ export const App: React.FC = () => {
                                 }}
                               >
                                 <span className="badge" style={{ background: 'rgba(0,0,0,0.68)', color: '#fff' }}>
-                                  {(item.extension || '.mp4').replace('.', '').toUpperCase()}
+                                  {(item.extension || (item.kind === 'other' ? 'FILE' : '.mp4')).replace('.', '').toUpperCase()}
                                 </span>
                                 {item.subtitles && item.subtitles.length > 0 && (
                                   <span className="badge badge-cyan" style={{ background: 'rgba(0,0,0,0.68)' }}>
@@ -1465,6 +1478,8 @@ export const App: React.FC = () => {
                             <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, flex: 1 }}>
                               {item.kind === 'folder' ? (
                                 <Folder size={18} color="#f87171" />
+                              ) : item.kind === 'other' ? (
+                                <FileIcon size={18} color="#cbd5e1" />
                               ) : (
                                 <FileVideo size={18} color="#fb7185" />
                               )}

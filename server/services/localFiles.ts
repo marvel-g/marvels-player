@@ -160,6 +160,22 @@ export async function listLocalDirectory(
           mimeType: 'text/vtt',
           streamUrl: `/api/local/subtitle?path=${encodeURIComponent(fullPath)}`,
         });
+      } else {
+        const ext = getExtension(dirent.name);
+        videos.push({
+          id: `local:${fullPath}`,
+          sourceId,
+          sourceKind: 'local-path',
+          name: dirent.name,
+          kind: 'other',
+          path: fullPath,
+          parentPath: resolved,
+          size: stat.size,
+          modifiedAt: stat.mtimeMs,
+          extension: ext,
+          mimeType: getMimeType(dirent.name),
+          streamUrl: `/api/local/stream?path=${encodeURIComponent(fullPath)}`,
+        });
       }
     }),
   );
@@ -177,6 +193,7 @@ export async function listLocalDirectory(
 
   // Match subtitles to each video (exact base name or prefix match first, then remaining folder subs)
   for (const video of videos) {
+    if (video.kind !== 'video') continue;
     const videoBase = getBaseName(video.name).toLowerCase();
     const matched = folderSubtitles.filter((s) =>
       getBaseName(s.label).toLowerCase().startsWith(videoBase),
@@ -188,7 +205,10 @@ export async function listLocalDirectory(
     a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
 
   folders.sort(naturalSort);
-  videos.sort(naturalSort);
+  videos.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'video' ? -1 : 1;
+    return naturalSort(a, b);
+  });
   subtitleEntries.sort(naturalSort);
 
   return {

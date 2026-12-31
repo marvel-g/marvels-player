@@ -10,11 +10,31 @@ export const VIDEO_EXTENSIONS = new Set([
   '.flv',
   '.wmv',
   '.ts',
+  '.mts',
+  '.m2ts',
   '.m3u8',
+  '.mpd',
   '.ogv',
+  '.ogm',
   '.3gp',
+  '.3g2',
   '.mpg',
   '.mpeg',
+  '.vob',
+  '.divx',
+  '.xvid',
+  '.rmvb',
+  '.rm',
+  '.asf',
+  '.f4v',
+  '.mp3',
+  '.m4a',
+  '.aac',
+  '.flac',
+  '.wav',
+  '.ogg',
+  '.opus',
+  '.wma',
 ]);
 
 export const SUBTITLE_EXTENSIONS = new Set(['.vtt', '.srt', '.ass', '.ssa']);
@@ -46,7 +66,7 @@ export function getExtension(filename: string): string {
 }
 
 export function isVideoFile(filename: string, mimeType?: string): boolean {
-  if (mimeType && mimeType.startsWith('video/')) return true;
+  if (mimeType && (mimeType.startsWith('video/') || mimeType.startsWith('audio/'))) return true;
   if (mimeType === 'application/vnd.apple.mpegurl' || mimeType === 'application/x-mpegurl') return true;
   return VIDEO_EXTENSIONS.has(getExtension(filename));
 }

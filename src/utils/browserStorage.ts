@@ -142,6 +142,22 @@ export async function listBrowserDirectory(
         });
       } else if (isSubtitleFilename(name)) {
         subs.push({ name, fileHandle: fh, ext: getFileExt(name) });
+      } else {
+        const file = await fh.getFile();
+        videos.push({
+          id: `bdir:${sourceId}:${entryPath}`,
+          sourceId,
+          sourceKind: 'browser-dir',
+          name,
+          kind: 'other',
+          path: entryPath,
+          parentPath: currentPath,
+          size: file.size,
+          modifiedAt: file.lastModified,
+          extension: getFileExt(name),
+          mimeType: file.type || 'application/octet-stream',
+          browserHandle: fh,
+        });
       }
     }
   }
@@ -162,6 +178,7 @@ export async function listBrowserDirectory(
   );
 
   for (const v of videos) {
+    if (v.kind !== 'video') continue;
     const base = getFileBase(v.name).toLowerCase();
     const matched = folderSubtitles.filter((s) => getFileBase(s.label).toLowerCase().startsWith(base));
     v.subtitles = matched.length > 0 ? matched : folderSubtitles;
@@ -170,7 +187,10 @@ export async function listBrowserDirectory(
   const naturalSort = (a: MediaEntry, b: MediaEntry) =>
     a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
   folders.sort(naturalSort);
-  videos.sort(naturalSort);
+  videos.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'video' ? -1 : 1;
+    return naturalSort(a, b);
+  });
 
   return { entries: [...folders, ...videos], subtitles: folderSubtitles };
 }

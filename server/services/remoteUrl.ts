@@ -152,6 +152,20 @@ export async function listRemoteUrlDirectory(
         mimeType: 'text/vtt',
         streamUrl: `/api/url/subtitle?url=${encodeURIComponent(resolved.href)}`,
       });
+    } else if (pathnameName) {
+      const ext = getExtension(pathnameName);
+      videos.push({
+        id: `url:${resolved.href}`,
+        sourceId,
+        sourceKind: 'url',
+        name: pathnameName || name,
+        kind: 'other',
+        path: resolved.href,
+        parentPath: targetUrl,
+        extension: ext,
+        mimeType: getMimeType(pathnameName),
+        streamUrl: `/api/url/stream?url=${encodeURIComponent(resolved.href)}`,
+      });
     }
   }
 
@@ -167,12 +181,18 @@ export async function listRemoteUrlDirectory(
   });
 
   for (const v of videos) {
+    if (v.kind !== 'video') continue;
     const base = getBaseName(v.name).toLowerCase();
     const matched = folderSubtitles.filter((s) =>
       getBaseName(s.label).toLowerCase().startsWith(base),
     );
     v.subtitles = matched.length > 0 ? matched : folderSubtitles;
   }
+
+  videos.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'video' ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  });
 
   return {
     entries: [...folders, ...videos],
