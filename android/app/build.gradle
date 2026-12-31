@@ -8,7 +8,7 @@ def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
 def otaBuildEnv = System.getenv("OTA_BUILD") ?: System.getenv("GITHUB_RUN_NUMBER")
-def appVersionCode = (otaBuildEnv != null && otaBuildEnv.isInteger()) ? Math.max(2, otaBuildEnv.toInteger()) : 14
+def appVersionCode = (otaBuildEnv != null && otaBuildEnv.isInteger()) ? Math.max(2, otaBuildEnv.toInteger()) : 15
 def appVersionName = System.getenv("VITE_APP_VERSION") ?: "1.0.${appVersionCode}"
 def otaKeystorePath = System.getenv("OTA_KEYSTORE_PATH")
 

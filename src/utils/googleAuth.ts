@@ -152,6 +152,26 @@ export interface GoogleAuthResult {
   user: GoogleAuthUser | null;
 }
 
+async function verifyDriveScope(accessToken: string): Promise<void> {
+  try {
+    const resp = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (resp.status === 403 || resp.status === 401) {
+      const txt = await resp.text().catch(() => '');
+      if (resp.status === 403 && /ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficientPermissions|insufficient authentication scopes/i.test(txt)) {
+        throw new Error(
+          'Google Drive access permission was not granted. Please tap Sign in with Google again and check "See and download all your Google Drive files".',
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Google Drive access permission')) {
+      throw err;
+    }
+  }
+}
+
 export async function signInWithGoogle(cfg: PlayerConfig): Promise<GoogleAuthResult> {
   let accessToken = '';
   let expiresAt = 0;
@@ -170,6 +190,16 @@ export async function signInWithGoogle(cfg: PlayerConfig): Promise<GoogleAuthRes
     const res = await requestWebGisToken(webClientId, false, cfg.gdriveAuthUser?.email);
     accessToken = res.accessToken;
     expiresAt = res.expiresAt;
+  }
+
+  try {
+    await verifyDriveScope(accessToken);
+  } catch (err) {
+    await syncOAuthSessionToServer('', 0);
+    if (isAndroidNative()) {
+      await MarvelMedia.signOutGoogleDrive({ token: accessToken }).catch(() => {});
+    }
+    throw err;
   }
 
   const user = (await fetchGoogleUserInfo(accessToken)) ?? cfg.gdriveAuthUser ?? null;

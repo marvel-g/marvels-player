@@ -63,8 +63,10 @@ export async function getDriveFolderMeta(
         isFolder: data.mimeType === 'application/vnd.google-apps.folder',
       };
     }
-    const errText = await resp.text().catch(() => '');
-    throw new Error(`Google Drive API error (${resp.status}): ${errText || resp.statusText}`);
+    if (resp.status !== 401 && resp.status !== 403) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`Google Drive API error (${resp.status}): ${errText || resp.statusText}`);
+    }
   }
 
   // Public fallback: fetch folder page title
@@ -103,11 +105,13 @@ export async function getDriveSingleFileEntry(
     if (auth.apiKey && !auth.oauthToken) url.searchParams.set('key', auth.apiKey);
 
     const resp = await fetch(url, { headers: buildAuthHeaders(auth) });
-    if (!resp.ok) {
+    if (resp.ok) {
+      const f = (await resp.json()) as DriveApiFile;
+      return mapDriveApiFileToEntry(sourceId, fileId, f);
+    }
+    if (resp.status !== 401 && resp.status !== 403) {
       throw new Error(`Could not load Drive file (${resp.status}). Check link permissions or API credentials.`);
     }
-    const f = (await resp.json()) as DriveApiFile;
-    return mapDriveApiFileToEntry(sourceId, fileId, f);
   }
 
   // Public file metadata fallback
@@ -156,7 +160,15 @@ export async function listDriveFolder(
   folderName?: string;
 }> {
   if (auth.oauthToken || auth.apiKey) {
-    return listDriveFolderViaApi(sourceId, folderId, auth);
+    try {
+      return await listDriveFolderViaApi(sourceId, folderId, auth);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/Google Drive API error \((401|403)\)/.test(msg)) {
+        return listDriveFolderPublic(sourceId, folderId);
+      }
+      throw err;
+    }
   }
   return listDriveFolderPublic(sourceId, folderId);
 }
@@ -708,6 +720,10 @@ export async function streamDriveVideo(
         const headers = buildAuthHeaders(auth);
         if (rangeHeader) headers.Range = rangeHeader;
         upstream = (await fetchFollowRedirectsWithCookies(url.toString(), headers)).response;
+        if (upstream.status === 401 || upstream.status === 403) {
+          await upstream.body?.cancel().catch(() => {});
+          upstream = await resolvePublicDownloadRequest(fileId, rangeHeader);
+        }
       } else {
         upstream = await resolvePublicDownloadRequest(fileId, rangeHeader);
       }
@@ -792,6 +808,10 @@ export async function serveDriveSubtitle(
     url.searchParams.set('supportsAllDrives', 'true');
     if (auth.apiKey && !auth.oauthToken) url.searchParams.set('key', auth.apiKey);
     upstream = await fetch(url, { headers: buildAuthHeaders(auth) });
+    if (upstream.status === 401 || upstream.status === 403) {
+      await upstream.body?.cancel().catch(() => {});
+      upstream = await resolvePublicDownloadRequest(fileId);
+    }
   } else {
     upstream = await resolvePublicDownloadRequest(fileId);
   }

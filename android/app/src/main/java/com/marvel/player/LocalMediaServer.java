@@ -1135,17 +1135,17 @@ public class LocalMediaServer {
                     JSONObject obj = new JSONObject(readAllUtf8(conn.getInputStream()));
                     return obj.optString("name", "Google Drive");
                 }
-            } else {
-                String folderUrl = "https://drive.google.com/drive/folders/" + urlEncode(folderId) +
-                    (resourceKey.isEmpty() ? "" : "?resourcekey=" + urlEncode(resourceKey));
-                HttpURLConnection conn = openConn(folderUrl, "", null);
-                if (conn.getResponseCode() == 200) {
-                    String html = readAllUtf8(conn.getInputStream());
-                    Matcher m = Pattern.compile("<title>([^<]+)</title>", Pattern.CASE_INSENSITIVE).matcher(html);
-                    if (m.find()) {
-                        String title = decodeHtml(m.group(1)).replaceAll("\\s*-\\s*Google Drive\\s*$", "").trim();
-                        if (!title.isEmpty() && !"Google Drive".equals(title)) return title;
-                    }
+                conn.disconnect();
+            }
+            String folderUrl = "https://drive.google.com/drive/folders/" + urlEncode(folderId) +
+                (resourceKey.isEmpty() ? "" : "?resourcekey=" + urlEncode(resourceKey));
+            HttpURLConnection conn = openConn(folderUrl, "", null);
+            if (conn.getResponseCode() == 200) {
+                String html = readAllUtf8(conn.getInputStream());
+                Matcher m = Pattern.compile("<title>([^<]+)</title>", Pattern.CASE_INSENSITIVE).matcher(html);
+                if (m.find()) {
+                    String title = decodeHtml(m.group(1)).replaceAll("\\s*-\\s*Google Drive\\s*$", "").trim();
+                    if (!title.isEmpty() && !"Google Drive".equals(title)) return title;
                 }
             }
         } catch (Exception ignored) {}
@@ -1197,8 +1197,10 @@ public class LocalMediaServer {
         List<JSONObject> subs = new ArrayList<>();
         Set<String> seenIds = new HashSet<>();
 
+        boolean usedApi = false;
         if (!apiKey.isEmpty() || !oauthToken.isEmpty()) {
             String pageToken = null;
+            boolean fallbackPublic = false;
             do {
                 StringBuilder u = new StringBuilder("https://www.googleapis.com/drive/v3/files?q=");
                 u.append(urlEncode("'" + folderId + "' in parents and trashed = false"));
@@ -1219,10 +1221,18 @@ public class LocalMediaServer {
                     }
                 }
                 int code = conn.getResponseCode();
+                if ((code == 401 || code == 403) && folders.isEmpty() && videos.isEmpty() && subs.isEmpty()) {
+                    conn.disconnect();
+                    fallbackPublic = true;
+                    break;
+                }
                 if (code != 200) {
+                    conn.disconnect();
                     throw new IOException("Google Drive API error (" + code + ")");
                 }
                 JSONObject data = new JSONObject(readAllUtf8(conn.getInputStream()));
+                conn.disconnect();
+                usedApi = true;
                 JSONArray files = data.optJSONArray("files");
                 if (files != null) {
                     for (int i = 0; i < files.length(); i++) {
@@ -1236,7 +1246,11 @@ public class LocalMediaServer {
                 pageToken = data.optString("nextPageToken", "");
                 if (pageToken.isEmpty()) pageToken = null;
             } while (pageToken != null);
-        } else {
+            if (!fallbackPublic && usedApi) {
+                // Skip public HTML scraping when API succeeded cleanly
+            }
+        }
+        if (!usedApi) {
             // Strategy 1: Fetch drive.google.com/drive/folders/<ID> and parse _DRIVE_ivd JSON (includes exact mimeType + file sizes)
             boolean sawAuthWall = false;
             int folderStatus = 0;
@@ -1571,6 +1585,13 @@ public class LocalMediaServer {
                         oauthToken = refreshed;
                     }
                     continue;
+                }
+                if ((status == 401 || status == 403) && (!apiKey.isEmpty() || !oauthToken.isEmpty())) {
+                    conn.disconnect();
+                    apiKey = "";
+                    oauthToken = "";
+                    conn = openPublicDriveDownload(fileId, rangeHeader);
+                    break;
                 }
                 if ((status == 401 || status == 403 || status >= 500 || badHtml) && attempt == 0) {
                     conn.disconnect();
