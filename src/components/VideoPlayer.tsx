@@ -187,6 +187,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [isLandscapeViewport, setIsLandscapeViewport] = React.useState(
     () => typeof window !== 'undefined' && window.innerWidth > window.innerHeight,
   );
+  const [doubleTapSeekFeedback, setDoubleTapSeekFeedback] = React.useState<{
+    side: 'left' | 'right';
+    seconds: number;
+  } | null>(null);
+  const lastTapRef = React.useRef<{ time: number; side: 'left' | 'center' | 'right' } | null>(null);
+  const singleTapTimerRef = React.useRef<number | null>(null);
+  const seekBurstTimerRef = React.useRef<number | null>(null);
+  const seekBurstRef = React.useRef<{ side: 'left' | 'right'; total: number }>({ side: 'right', total: 0 });
 
   // Panning state when zoomed
   const dragPanRef = React.useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
@@ -642,6 +650,69 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     [showOsd],
   );
 
+  React.useEffect(() => {
+    return () => {
+      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+      if (seekBurstTimerRef.current) window.clearTimeout(seekBurstTimerRef.current);
+    };
+  }, []);
+
+  const handleSurfaceTap = React.useCallback(
+    (clientX: number) => {
+      if (viewMode === 'mini') return;
+      if (activeDrawer) {
+        setActiveDrawer(null);
+        return;
+      }
+      const el = containerRef.current;
+      const rect = el?.getBoundingClientRect();
+      const relX = rect && rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
+      const side: 'left' | 'center' | 'right' =
+        relX < 0.42 ? 'left' : relX > 0.58 ? 'right' : 'center';
+
+      const now = Date.now();
+      const prev = lastTapRef.current;
+
+      if (prev && now - prev.time <= 300 && side !== 'center' && prev.side === side) {
+        if (singleTapTimerRef.current) {
+          window.clearTimeout(singleTapTimerRef.current);
+          singleTapTimerRef.current = null;
+        }
+        lastTapRef.current = { time: now, side };
+
+        const step = config.skipSeconds || 10;
+        const delta = side === 'right' ? step : -step;
+        const v = videoRef.current;
+        if (v) {
+          v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + delta));
+        }
+
+        const nextTotal =
+          seekBurstRef.current.side === side && seekBurstTimerRef.current !== null
+            ? seekBurstRef.current.total + step
+            : step;
+        seekBurstRef.current = { side, total: nextTotal };
+        setDoubleTapSeekFeedback({ side, seconds: nextTotal });
+
+        if (seekBurstTimerRef.current) window.clearTimeout(seekBurstTimerRef.current);
+        seekBurstTimerRef.current = window.setTimeout(() => {
+          seekBurstTimerRef.current = null;
+          seekBurstRef.current = { side, total: 0 };
+          setDoubleTapSeekFeedback(null);
+        }, 700);
+        return;
+      }
+
+      lastTapRef.current = { time: now, side };
+      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+      singleTapTimerRef.current = window.setTimeout(() => {
+        singleTapTimerRef.current = null;
+        toggleControlsOverlay();
+      }, 230);
+    },
+    [viewMode, activeDrawer, config.skipSeconds, toggleControlsOverlay],
+  );
+
   const changeRate = React.useCallback(
     (rate: number) => {
       const clamped = Math.max(0.25, Math.min(4, Number(rate.toFixed(2))));
@@ -992,8 +1063,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onMouseLeave={() => {
         if (isPlaying && !activeDrawer) setControlsVisible(false);
       }}
-      onClick={() => {
-        if (!isMini) toggleControlsOverlay();
+      onClick={(e) => {
+        if (!isMini) handleSurfaceTap(e.clientX);
       }}
       style={
         isMini
@@ -1020,6 +1091,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               alignItems: 'center',
               justifyContent: 'center',
               userSelect: 'none',
+              touchAction: 'manipulation',
             }
       }
     >
@@ -1051,10 +1123,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }}
         onClick={(e) => {
           e.stopPropagation();
-          if (!isMini) toggleControlsOverlay();
-        }}
-        onDoubleClick={() => {
-          if (!isMini) toggleFullscreen();
+          if (!isMini) handleSurfaceTap(e.clientX);
         }}
         onMouseDown={(e) => {
           if (adjustments.zoom <= 1) return;
@@ -1520,38 +1589,148 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* Full Stage / Theater Controls */}
       {!isMini && (
         <>
-          {/* Center Play / Pause Quick Overlay when controls are visible */}
-          {(controlsVisible || !isPlaying) && !isBuffering && !videoError && !activeDrawer && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                togglePlay();
-                bumpControls();
+          {/* Double-Tap Left / Right Seek Ripple Indicator */}
+          {doubleTapSeekFeedback && (
+            <div
+              style={{
+                position: 'absolute',
+                top: '50%',
+                left: doubleTapSeekFeedback.side === 'left' ? '18%' : undefined,
+                right: doubleTapSeekFeedback.side === 'right' ? '18%' : undefined,
+                transform: 'translateY(-50%)',
+                padding: '12px 18px',
+                borderRadius: 999,
+                background: 'rgba(10, 12, 18, 0.78)',
+                border: '1px solid rgba(248, 113, 113, 0.45)',
+                color: '#fff',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                fontSize: 15,
+                fontWeight: 700,
+                pointerEvents: 'none',
+                zIndex: 32,
+                boxShadow: '0 10px 28px rgba(0,0,0,0.65)',
               }}
-              aria-label={isPlaying ? 'Pause Video' : 'Play Video'}
+            >
+              {doubleTapSeekFeedback.side === 'left' ? (
+                <>
+                  <RotateCcw size={18} />
+                  <span>-{doubleTapSeekFeedback.seconds}s</span>
+                </>
+              ) : (
+                <>
+                  <span>+{doubleTapSeekFeedback.seconds}s</span>
+                  <RotateCw size={18} />
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Center Rewind / Play-Pause / Forward Quick Overlay when controls are visible */}
+          {(controlsVisible || !isPlaying) && !isBuffering && !videoError && !activeDrawer && (
+            <div
               style={{
                 position: 'absolute',
                 left: '50%',
                 top: '50%',
                 transform: 'translate(-50%, -50%)',
-                width: 66,
-                height: 66,
-                borderRadius: '50%',
-                border: '1px solid rgba(255,255,255,0.28)',
-                background: 'rgba(10, 12, 18, 0.72)',
-                backdropFilter: 'blur(8px)',
-                color: '#fff',
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'center',
-                cursor: 'pointer',
+                gap: 24,
+                pointerEvents: 'none',
                 zIndex: 28,
-                boxShadow: '0 10px 30px rgba(0, 0, 0, 0.6)',
               }}
             >
-              {isPlaying ? <Pause size={28} /> : <Play size={28} style={{ marginLeft: 3 }} />}
-            </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  seekBy(-config.skipSeconds);
+                  bumpControls();
+                }}
+                aria-label={`Rewind ${config.skipSeconds} seconds`}
+                style={{
+                  width: 52,
+                  height: 52,
+                  borderRadius: '50%',
+                  border: '1px solid rgba(255,255,255,0.24)',
+                  background: 'rgba(10, 12, 18, 0.7)',
+                  backdropFilter: 'blur(8px)',
+                  color: '#fff',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  pointerEvents: 'auto',
+                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.55)',
+                }}
+              >
+                <RotateCcw size={18} />
+                <span className="mono" style={{ fontSize: 10, fontWeight: 700, lineHeight: 1.1 }}>
+                  -{config.skipSeconds}s
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  togglePlay();
+                  bumpControls();
+                }}
+                aria-label={isPlaying ? 'Pause Video' : 'Play Video'}
+                style={{
+                  width: 66,
+                  height: 66,
+                  borderRadius: '50%',
+                  border: '1px solid rgba(255,255,255,0.28)',
+                  background: 'rgba(10, 12, 18, 0.72)',
+                  backdropFilter: 'blur(8px)',
+                  color: '#fff',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  pointerEvents: 'auto',
+                  boxShadow: '0 10px 30px rgba(0, 0, 0, 0.6)',
+                }}
+              >
+                {isPlaying ? <Pause size={28} /> : <Play size={28} style={{ marginLeft: 3 }} />}
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  seekBy(config.skipSeconds);
+                  bumpControls();
+                }}
+                aria-label={`Forward ${config.skipSeconds} seconds`}
+                style={{
+                  width: 52,
+                  height: 52,
+                  borderRadius: '50%',
+                  border: '1px solid rgba(255,255,255,0.24)',
+                  background: 'rgba(10, 12, 18, 0.7)',
+                  backdropFilter: 'blur(8px)',
+                  color: '#fff',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  pointerEvents: 'auto',
+                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.55)',
+                }}
+              >
+                <RotateCw size={18} />
+                <span className="mono" style={{ fontSize: 10, fontWeight: 700, lineHeight: 1.1 }}>
+                  +{config.skipSeconds}s
+                </span>
+              </button>
+            </div>
           )}
 
           {/* Top Gradient Bar */}
