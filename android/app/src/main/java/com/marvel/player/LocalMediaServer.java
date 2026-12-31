@@ -1398,20 +1398,66 @@ public class LocalMediaServer {
         }
     }
 
+    private static final long MAX_GDRIVE_CHUNK_BYTES = 6L * 1024L * 1024L;
+
+    private static String normalizeDriveRange(String rangeHeader) {
+        if (rangeHeader == null || rangeHeader.isEmpty()) return null;
+        Matcher m = Pattern.compile("^bytes=(\\d+)-(\\d*)$", Pattern.CASE_INSENSITIVE).matcher(rangeHeader.trim());
+        if (!m.matches()) return rangeHeader;
+        try {
+            long start = Long.parseLong(m.group(1));
+            String endGroup = m.group(2);
+            if (endGroup == null || endGroup.isEmpty()) {
+                return "bytes=" + start + "-" + (start + MAX_GDRIVE_CHUNK_BYTES - 1L);
+            }
+            long end = Long.parseLong(endGroup);
+            if (end < start || (end - start + 1L) > MAX_GDRIVE_CHUNK_BYTES) {
+                return "bytes=" + start + "-" + (start + MAX_GDRIVE_CHUNK_BYTES - 1L);
+            }
+        } catch (NumberFormatException ignored) {}
+        return rangeHeader;
+    }
+
     private void handleGDriveStream(String fileId, Map<String, String> query, Map<String, String> headers, OutputStream out) throws Exception {
         String name = query.getOrDefault("name", "video.mp4");
         String apiKey = headerOrQuery(headers, query, "x-gdrive-api-key", "apiKey");
         String oauthToken = headerOrQuery(headers, query, "x-gdrive-oauth-token", "oauthToken");
-        String rangeHeader = headers.get("range");
+        String rangeHeader = normalizeDriveRange(headers.get("range"));
 
-        HttpURLConnection conn;
-        if (!apiKey.isEmpty() || !oauthToken.isEmpty()) {
-            String u = "https://www.googleapis.com/drive/v3/files/" + urlEncode(fileId) + "?alt=media&supportsAllDrives=true" +
-                (oauthToken.isEmpty() && !apiKey.isEmpty() ? "&key=" + urlEncode(apiKey) : "");
-            conn = openConn(u, oauthToken, rangeHeader);
-        } else {
-            conn = openPublicDriveDownload(fileId, rangeHeader);
+        Exception lastErr = null;
+        HttpURLConnection conn = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                if (!apiKey.isEmpty() || !oauthToken.isEmpty()) {
+                    String u = "https://www.googleapis.com/drive/v3/files/" + urlEncode(fileId) + "?alt=media&supportsAllDrives=true" +
+                        (oauthToken.isEmpty() && !apiKey.isEmpty() ? "&key=" + urlEncode(apiKey) : "");
+                    conn = openConnFollowAll(u, oauthToken, null, rangeHeader);
+                } else {
+                    conn = openPublicDriveDownload(fileId, rangeHeader);
+                }
+
+                int status = conn.getResponseCode();
+                String ct = conn.getContentType();
+                boolean badHtml = ct != null && ct.toLowerCase(Locale.US).contains("text/html") && status < 400;
+                if ((status == 401 || status == 403 || status >= 500 || badHtml) && attempt == 0) {
+                    conn.disconnect();
+                    driveCache.remove(fileId);
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                    continue;
+                }
+                break;
+            } catch (Exception ex) {
+                lastErr = ex;
+                if (conn != null) conn.disconnect();
+                driveCache.remove(fileId);
+                if (attempt == 0) {
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                    continue;
+                }
+                throw ex;
+            }
         }
+        if (conn == null && lastErr != null) throw lastErr;
 
         proxyUpstreamConnection(conn, getMimeType(name, "video/mp4"), out);
     }
@@ -1425,7 +1471,7 @@ public class LocalMediaServer {
         if (!apiKey.isEmpty() || !oauthToken.isEmpty()) {
             String u = "https://www.googleapis.com/drive/v3/files/" + urlEncode(fileId) + "?alt=media&supportsAllDrives=true" +
                 (oauthToken.isEmpty() && !apiKey.isEmpty() ? "&key=" + urlEncode(apiKey) : "");
-            conn = openConn(u, oauthToken, null);
+            conn = openConnFollowAll(u, oauthToken, null, null);
         } else {
             conn = openPublicDriveDownload(fileId, null);
         }
@@ -1436,20 +1482,21 @@ public class LocalMediaServer {
     private HttpURLConnection openPublicDriveDownload(String fileId, String rangeHeader) throws Exception {
         ResolvedDownload cached = driveCache.get(fileId);
         if (cached != null && cached.expiresAt > System.currentTimeMillis()) {
-            HttpURLConnection c = openConnWithCookies(cached.url, cached.cookies, rangeHeader);
+            HttpURLConnection c = openConnFollowAll(cached.url, "", cached.cookies, rangeHeader);
             String ct = c.getContentType();
-            if (c.getResponseCode() < 400 && (ct == null || !ct.contains("text/html"))) {
+            if (c.getResponseCode() < 400 && (ct == null || !ct.toLowerCase(Locale.US).contains("text/html"))) {
                 return c;
             }
+            c.disconnect();
             driveCache.remove(fileId);
         }
 
         String initUrl = "https://drive.usercontent.google.com/download?id=" + urlEncode(fileId) + "&export=download&confirm=t";
-        HttpURLConnection first = openConnWithCookies(initUrl, null, rangeHeader);
+        HttpURLConnection first = openConnFollowAll(initUrl, "", null, rangeHeader);
         String ct = first.getContentType();
-        if (ct == null || !ct.contains("text/html")) {
+        if (ct == null || !ct.toLowerCase(Locale.US).contains("text/html")) {
             if (first.getResponseCode() < 400) {
-                driveCache.put(fileId, new ResolvedDownload(first.getURL().toString(), null, System.currentTimeMillis() + 240_000));
+                driveCache.put(fileId, new ResolvedDownload(first.getURL().toString(), null, System.currentTimeMillis() + 300_000));
             }
             return first;
         }
@@ -1465,6 +1512,7 @@ public class LocalMediaServer {
             }
         }
         String cookieStr = cookieJoin.toString();
+        first.disconnect();
 
         Matcher formM = Pattern.compile("<form[^>]*id=\"download-form\"[^>]*action=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE).matcher(html);
         if (formM.find()) {
@@ -1476,8 +1524,14 @@ public class LocalMediaServer {
                 sep = '&';
             }
             String confirmedUrl = action.toString();
-            driveCache.put(fileId, new ResolvedDownload(confirmedUrl, cookieStr, System.currentTimeMillis() + 240_000));
-            return openConnWithCookies(confirmedUrl, cookieStr, rangeHeader);
+            driveCache.put(fileId, new ResolvedDownload(confirmedUrl, cookieStr, System.currentTimeMillis() + 300_000));
+            return openConnFollowAll(confirmedUrl, "", cookieStr, rangeHeader);
+        }
+
+        Matcher errM = Pattern.compile("<p[^>]*class=\"uc-error-caption\"[^>]*>([\\s\\S]*?)</p>", Pattern.CASE_INSENSITIVE).matcher(html);
+        if (errM.find()) {
+            String caption = decodeHtml(errM.group(1).replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim());
+            throw new IOException("Google Drive error: " + caption);
         }
 
         throw new IOException("Google Drive returned HTML instead of video bytes. Check link permissions.");
@@ -1889,21 +1943,57 @@ public class LocalMediaServer {
     }
 
     private HttpURLConnection openConnFollowAll(String urlStr) throws IOException {
+        return openConnFollowAll(urlStr, "", null, null);
+    }
+
+    private HttpURLConnection openConnFollowAll(String urlStr, String bearerToken, String initialCookies, String rangeHeader) throws IOException {
         String current = urlStr;
-        for (int i = 0; i < 6; i++) {
-            HttpURLConnection conn = openConn(current, "", null);
+        String initialHost = new URL(urlStr).getHost();
+        Map<String, String> cookieJar = new java.util.LinkedHashMap<>();
+        if (initialCookies != null && !initialCookies.isEmpty()) {
+            for (String pair : initialCookies.split(";")) {
+                int eq = pair.indexOf('=');
+                if (eq > 0) {
+                    cookieJar.put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
+                }
+            }
+        }
+
+        for (int i = 0; i < 8; i++) {
+            URL parsedCurrent = new URL(current);
+            String tokenForHost = parsedCurrent.getHost().equalsIgnoreCase(initialHost) ? bearerToken : "";
+            StringBuilder cookieHeader = new StringBuilder();
+            for (Map.Entry<String, String> entry : cookieJar.entrySet()) {
+                if (cookieHeader.length() > 0) cookieHeader.append("; ");
+                cookieHeader.append(entry.getKey()).append('=').append(entry.getValue());
+            }
+
+            HttpURLConnection conn = openConnWithCookies(current, cookieHeader.toString(), tokenForHost, rangeHeader);
             conn.setInstanceFollowRedirects(false);
             int code = conn.getResponseCode();
+
+            List<String> setCookies = conn.getHeaderFields().get("Set-Cookie");
+            if (setCookies != null) {
+                for (String sc : setCookies) {
+                    int semi = sc.indexOf(';');
+                    String kv = semi > 0 ? sc.substring(0, semi) : sc;
+                    int eq = kv.indexOf('=');
+                    if (eq > 0) {
+                        cookieJar.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
+                    }
+                }
+            }
+
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = conn.getHeaderField("Location");
                 conn.disconnect();
                 if (loc == null || loc.isEmpty()) return conn;
-                current = new URL(new URL(current), loc).toString();
+                current = new URL(parsedCurrent, loc).toString();
                 continue;
             }
             return conn;
         }
-        return openConn(current, "", null);
+        return openConnWithCookies(current, "", "", rangeHeader);
     }
 
     // --- HTTP helpers ---
@@ -1912,7 +2002,7 @@ public class LocalMediaServer {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setInstanceFollowRedirects(true);
         conn.setConnectTimeout(15000);
-        conn.setReadTimeout(30000);
+        conn.setReadTimeout(45000);
         conn.setRequestProperty("User-Agent", BROWSER_UA);
         if (bearerToken != null && !bearerToken.isEmpty()) {
             conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
@@ -1923,12 +2013,16 @@ public class LocalMediaServer {
         return conn;
     }
 
-    private HttpURLConnection openConnWithCookies(String urlStr, String cookies, String rangeHeader) throws IOException {
-        HttpURLConnection conn = openConn(urlStr, "", rangeHeader);
+    private HttpURLConnection openConnWithCookies(String urlStr, String cookies, String bearerToken, String rangeHeader) throws IOException {
+        HttpURLConnection conn = openConn(urlStr, bearerToken, rangeHeader);
         if (cookies != null && !cookies.isEmpty()) {
             conn.setRequestProperty("Cookie", cookies);
         }
         return conn;
+    }
+
+    private HttpURLConnection openConnWithCookies(String urlStr, String cookies, String rangeHeader) throws IOException {
+        return openConnWithCookies(urlStr, cookies, "", rangeHeader);
     }
 
     private void proxyUpstreamConnection(HttpURLConnection conn, String fallbackMime, OutputStream out) throws IOException {

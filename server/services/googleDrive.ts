@@ -499,6 +499,89 @@ function organizeDriveEntries(
   };
 }
 
+const MAX_GDRIVE_CHUNK_BYTES = 6 * 1024 * 1024;
+
+function normalizeDriveRange(rangeHeader?: string): string | undefined {
+  if (!rangeHeader) return undefined;
+  const match = rangeHeader.trim().match(/^bytes=(\d+)-(\d*)$/i);
+  if (!match) return rangeHeader;
+  const start = Number(match[1]);
+  if (!Number.isFinite(start) || start < 0) return rangeHeader;
+  if (!match[2]) {
+    return `bytes=${start}-${start + MAX_GDRIVE_CHUNK_BYTES - 1}`;
+  }
+  const end = Number(match[2]);
+  if (!Number.isFinite(end) || end < start || end - start + 1 > MAX_GDRIVE_CHUNK_BYTES) {
+    return `bytes=${start}-${start + MAX_GDRIVE_CHUNK_BYTES - 1}`;
+  }
+  return rangeHeader;
+}
+
+async function fetchFollowRedirectsWithCookies(
+  urlStr: string,
+  baseHeaders: Record<string, string>,
+  initialCookies?: string,
+): Promise<{ response: globalThis.Response; cookieHeader: string; finalUrl: string }> {
+  const initialHost = new URL(urlStr).host;
+  const jar = new Map<string, string>();
+  if (initialCookies) {
+    for (const part of initialCookies.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) jar.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+    }
+  }
+
+  let current = urlStr;
+  for (let hop = 0; hop < 8; hop++) {
+    const parsed = new URL(current);
+    const headers: Record<string, string> = { ...baseHeaders };
+    if (parsed.host.toLowerCase() !== initialHost.toLowerCase()) {
+      delete headers.Authorization;
+    }
+    if (jar.size > 0) {
+      headers.Cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    }
+
+    const resp = await fetch(current, { headers, redirect: 'manual' });
+    for (const sc of resp.headers.getSetCookie?.() ?? []) {
+      const kv = sc.split(';')[0] ?? '';
+      const eq = kv.indexOf('=');
+      if (eq > 0) jar.set(kv.slice(0, eq).trim(), kv.slice(eq + 1).trim());
+    }
+
+    if (resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308) {
+      const loc = resp.headers.get('location');
+      await resp.body?.cancel().catch(() => {});
+      if (!loc) {
+        return {
+          response: resp,
+          cookieHeader: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
+          finalUrl: current,
+        };
+      }
+      current = new URL(loc, parsed).toString();
+      continue;
+    }
+
+    return {
+      response: resp,
+      cookieHeader: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
+      finalUrl: current,
+    };
+  }
+
+  const finalHeaders: Record<string, string> = { ...baseHeaders };
+  if (jar.size > 0) {
+    finalHeaders.Cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+  }
+  const resp = await fetch(current, { headers: finalHeaders, redirect: 'follow' });
+  return {
+    response: resp,
+    cookieHeader: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
+    finalUrl: resp.url || current,
+  };
+}
+
 async function resolvePublicDownloadRequest(
   fileId: string,
   rangeHeader?: string,
@@ -507,12 +590,12 @@ async function resolvePublicDownloadRequest(
   if (cached && cached.expiresAt > Date.now()) {
     const headers: Record<string, string> = { 'User-Agent': BROWSER_UA };
     if (rangeHeader) headers.Range = rangeHeader;
-    if (cached.cookieHeader) headers.Cookie = cached.cookieHeader;
-    const resp = await fetch(cached.url, { headers, redirect: 'follow' });
-    const ct = resp.headers.get('content-type') || '';
-    if (resp.ok && !ct.includes('text/html')) {
-      return resp;
+    const { response } = await fetchFollowRedirectsWithCookies(cached.url, headers, cached.cookieHeader);
+    const ct = response.headers.get('content-type') || '';
+    if (response.ok && !ct.toLowerCase().includes('text/html')) {
+      return response;
     }
+    await response.body?.cancel().catch(() => {});
     downloadUrlCache.delete(fileId);
   }
 
@@ -522,14 +605,16 @@ async function resolvePublicDownloadRequest(
   const reqHeaders: Record<string, string> = { 'User-Agent': BROWSER_UA };
   if (rangeHeader) reqHeaders.Range = rangeHeader;
 
-  const firstResp = await fetch(initialUrl, { headers: reqHeaders, redirect: 'follow' });
+  const first = await fetchFollowRedirectsWithCookies(initialUrl, reqHeaders);
+  const firstResp = first.response;
   const firstCt = firstResp.headers.get('content-type') || '';
 
-  if (!firstCt.includes('text/html')) {
+  if (!firstCt.toLowerCase().includes('text/html')) {
     if (firstResp.ok) {
       downloadUrlCache.set(fileId, {
-        url: firstResp.url || initialUrl,
-        expiresAt: Date.now() + 4 * 60 * 1000,
+        url: first.finalUrl || initialUrl,
+        cookieHeader: first.cookieHeader || undefined,
+        expiresAt: Date.now() + 5 * 60 * 1000,
       });
     }
     return firstResp;
@@ -537,8 +622,7 @@ async function resolvePublicDownloadRequest(
 
   // Parse Google Drive large-file virus-scan confirmation form
   const html = await firstResp.text();
-  const setCookies = firstResp.headers.getSetCookie?.() ?? [];
-  const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
+  const cookieHeader = first.cookieHeader;
 
   const formActionMatch = html.match(/<form[^>]*id="download-form"[^>]*action="([^"]+)"/i) ||
     html.match(/<form[^>]*action="([^"]*download[^"]*)"/i);
@@ -555,16 +639,16 @@ async function resolvePublicDownloadRequest(
     }
 
     const confirmedHeaders: Record<string, string> = { 'User-Agent': BROWSER_UA };
-    if (cookieHeader) confirmedHeaders.Cookie = cookieHeader;
     if (rangeHeader) confirmedHeaders.Range = rangeHeader;
 
     downloadUrlCache.set(fileId, {
       url: actionUrl.toString(),
       cookieHeader: cookieHeader || undefined,
-      expiresAt: Date.now() + 4 * 60 * 1000,
+      expiresAt: Date.now() + 5 * 60 * 1000,
     });
 
-    return fetch(actionUrl.toString(), { headers: confirmedHeaders, redirect: 'follow' });
+    const { response } = await fetchFollowRedirectsWithCookies(actionUrl.toString(), confirmedHeaders, cookieHeader);
+    return response;
   }
 
   // Try legacy confirm link fallback
@@ -574,9 +658,15 @@ async function resolvePublicDownloadRequest(
       fileId,
     )}`;
     const confirmedHeaders: Record<string, string> = { 'User-Agent': BROWSER_UA };
-    if (cookieHeader) confirmedHeaders.Cookie = cookieHeader;
     if (rangeHeader) confirmedHeaders.Range = rangeHeader;
-    return fetch(fallbackUrl, { headers: confirmedHeaders, redirect: 'follow' });
+    const { response } = await fetchFollowRedirectsWithCookies(fallbackUrl, confirmedHeaders, cookieHeader);
+    return response;
+  }
+
+  const captionMatch = html.match(/<p[^>]*class="uc-error-caption"[^>]*>([\s\S]*?)<\/p>/i);
+  if (captionMatch) {
+    const caption = decodeHtmlEntities(captionMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    throw new Error(`Google Drive error: ${caption}`);
   }
 
   throw new Error(
@@ -591,20 +681,47 @@ export async function streamDriveVideo(
   filenameHint: string,
   auth: DriveAuthOptions,
 ): Promise<void> {
-  const rangeHeader = req.headers.range;
-  let upstream: globalThis.Response;
+  const rangeHeader = normalizeDriveRange(req.headers.range);
+  let upstream: globalThis.Response | null = null;
+  let lastErr: unknown = null;
 
-  if (auth.oauthToken || auth.apiKey) {
-    const url = new URL(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`);
-    url.searchParams.set('alt', 'media');
-    url.searchParams.set('supportsAllDrives', 'true');
-    if (auth.apiKey && !auth.oauthToken) url.searchParams.set('key', auth.apiKey);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      if (auth.oauthToken || auth.apiKey) {
+        const url = new URL(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`);
+        url.searchParams.set('alt', 'media');
+        url.searchParams.set('supportsAllDrives', 'true');
+        if (auth.apiKey && !auth.oauthToken) url.searchParams.set('key', auth.apiKey);
 
-    const headers = buildAuthHeaders(auth);
-    if (rangeHeader) headers.Range = rangeHeader;
-    upstream = await fetch(url, { headers });
-  } else {
-    upstream = await resolvePublicDownloadRequest(fileId, rangeHeader);
+        const headers = buildAuthHeaders(auth);
+        if (rangeHeader) headers.Range = rangeHeader;
+        upstream = (await fetchFollowRedirectsWithCookies(url.toString(), headers)).response;
+      } else {
+        upstream = await resolvePublicDownloadRequest(fileId, rangeHeader);
+      }
+
+      const ct = upstream.headers.get('content-type') || '';
+      const badHtml = ct.toLowerCase().includes('text/html') && upstream.status < 400;
+      if ((upstream.status === 401 || upstream.status === 403 || upstream.status >= 500 || badHtml) && attempt === 0) {
+        await upstream.body?.cancel().catch(() => {});
+        downloadUrlCache.delete(fileId);
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      break;
+    } catch (err) {
+      lastErr = err;
+      downloadUrlCache.delete(fileId);
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!upstream) {
+    throw lastErr instanceof Error ? lastErr : new Error('Drive upstream unavailable');
   }
 
   if (!upstream.ok && upstream.status !== 206) {

@@ -125,6 +125,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const [resolvedUrl, setResolvedUrl] = React.useState('');
   const [videoError, setVideoError] = React.useState<string | null>(null);
+  const [failedAtTime, setFailedAtTime] = React.useState(0);
+  const [reconnectingAttempt, setReconnectingAttempt] = React.useState<number | null>(null);
+  const [retryNonce, setRetryNonce] = React.useState(0);
+  const lastValidTimeRef = React.useRef(0);
+  const hasLoadedMetadataRef = React.useRef(false);
+  const retryCountRef = React.useRef(0);
+  const retryTimerRef = React.useRef<number | null>(null);
+  const pendingSeekTimeRef = React.useRef<number | null>(null);
   const [isPlaying, setIsPlaying] = React.useState(false);
   const [isBuffering, setIsBuffering] = React.useState(true);
   const [currentTime, setCurrentTime] = React.useState(0);
@@ -247,7 +255,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   React.useEffect(() => {
     let objectUrlToRevoke: string | null = null;
     let cancelled = false;
+    if (retryTimerRef.current) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     setVideoError(null);
+    setFailedAtTime(0);
+    setReconnectingAttempt(null);
+    setRetryNonce(0);
+    lastValidTimeRef.current = 0;
+    hasLoadedMetadataRef.current = false;
+    retryCountRef.current = 0;
+    pendingSeekTimeRef.current = null;
     setIsBuffering(true);
     setCurrentTime(0);
     setDuration(0);
@@ -281,20 +300,37 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => {
       cancelled = true;
       if (objectUrlToRevoke) URL.revokeObjectURL(objectUrlToRevoke);
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
     };
   }, [entry.id, entry.streamUrl, config.gdriveApiKey, config.gdriveOAuthToken]);
+
+  const triggerReconnect = React.useCallback((seekTo: number, attemptNum?: number) => {
+    pendingSeekTimeRef.current = seekTo > 0.5 ? seekTo : null;
+    setVideoError(null);
+    setIsBuffering(true);
+    setReconnectingAttempt(attemptNum ?? null);
+    setRetryNonce((n) => n + 1);
+  }, []);
 
   // Load media into <video> (with Hls.js when .m3u8)
   React.useEffect(() => {
     const video = videoRef.current;
     if (!video || !resolvedUrl) return;
 
+    const effectiveUrl =
+      retryNonce > 0 && !resolvedUrl.startsWith('blob:')
+        ? `${resolvedUrl}${resolvedUrl.includes('?') ? '&' : '?'}retry=${retryNonce}`
+        : resolvedUrl;
+
     let hls: Hls | null = null;
     const isHls = resolvedUrl.toLowerCase().includes('.m3u8') || entry.extension === '.m3u8';
 
     if (isHls && Hls.isSupported() && !video.canPlayType('application/vnd.apple.mpegurl')) {
       hls = new Hls({ enableWorker: true });
-      hls.loadSource(resolvedUrl);
+      hls.loadSource(effectiveUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
         setHlsLevelLabel(`${data.levels.length} quality levels`);
@@ -309,7 +345,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }
       });
     } else {
-      video.src = resolvedUrl;
+      video.src = effectiveUrl;
+      if (retryNonce > 0) video.load();
     }
 
     video.playbackRate = playbackRate;
@@ -320,7 +357,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => {
       if (hls) hls.destroy();
     };
-  }, [resolvedUrl]);
+  }, [resolvedUrl, retryNonce]);
 
   // Initialize / sync Web Audio API (10-band EQ + 300% gain + Mono)
   const ensureWebAudio = React.useCallback(() => {
@@ -974,12 +1011,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onPlaying={() => {
           setIsPlaying(true);
           setIsBuffering(false);
+          setReconnectingAttempt(null);
+          retryCountRef.current = 0;
         }}
         onPause={() => setIsPlaying(false)}
         onLoadedMetadata={(e) => {
           const v = e.currentTarget;
+          hasLoadedMetadataRef.current = true;
           setDuration(v.duration || 0);
           setIsBuffering(false);
+          setReconnectingAttempt(null);
 
           // Check embedded audio tracks
           const tracksObj = (v as unknown as {
@@ -1000,8 +1041,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             setAudioTracks([]);
           }
 
-          // Resume from saved position
-          if (
+          // Restore interrupted timestamp on reconnect, or resume from saved progress
+          const reconnectTarget = pendingSeekTimeRef.current;
+          pendingSeekTimeRef.current = null;
+          if (reconnectTarget !== null && reconnectTarget > 0.5 && (!v.duration || reconnectTarget < v.duration - 1)) {
+            v.currentTime = reconnectTarget;
+            lastValidTimeRef.current = reconnectTarget;
+            showOsd(`Reconnected at ${formatTime(reconnectTarget)}`);
+          } else if (
             config.autoResume &&
             savedProgress &&
             !savedProgress.completed &&
@@ -1010,6 +1057,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             savedProgress.currentTime < v.duration - 15
           ) {
             v.currentTime = savedProgress.currentTime;
+            lastValidTimeRef.current = savedProgress.currentTime;
             setResumeBanner(savedProgress.currentTime);
             window.setTimeout(() => setResumeBanner(null), 6000);
           }
@@ -1018,6 +1066,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           const v = e.currentTarget;
           const t = v.currentTime;
           setCurrentTime(t);
+          if (Number.isFinite(t) && (t > 0.1 || !hasLoadedMetadataRef.current)) {
+            lastValidTimeRef.current = t;
+          }
           if (v.buffered.length > 0) {
             setBufferedEnd(v.buffered.end(v.buffered.length - 1));
           }
@@ -1055,13 +1106,76 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             setUpNextCountdown(5);
           }
         }}
-        onError={() => {
+        onError={(e) => {
+          const mediaErr = e.currentTarget.error;
+          const errCode = mediaErr?.code;
+          const resumeAt = Math.max(lastValidTimeRef.current, currentTime);
+
+          // Auto-reconnect transient mid-stream drops or network errors up to 3 times
+          if (
+            (hasLoadedMetadataRef.current || errCode === 2) &&
+            retryCountRef.current < 3 &&
+            resolvedUrl &&
+            !resolvedUrl.startsWith('blob:')
+          ) {
+            retryCountRef.current += 1;
+            const attempt = retryCountRef.current;
+            setReconnectingAttempt(attempt);
+            setIsBuffering(true);
+            if (retryTimerRef.current) window.clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = window.setTimeout(() => {
+              triggerReconnect(resumeAt, attempt);
+            }, attempt * 900);
+            return;
+          }
+
+          setReconnectingAttempt(null);
           setIsBuffering(false);
-          setVideoError(
-            'Could not play this video format or stream in the browser. For MKV/AVI with non-browser codecs (AC3/DTS/HEVC), try Edge/Chrome or convert/remux to MP4.',
-          );
+          setFailedAtTime(resumeAt);
+
+          if (errCode === 2) {
+            setVideoError(
+              'Network connection or Google Drive stream was interrupted. Tap Retry to resume from your last position.',
+            );
+          } else if (errCode === 3) {
+            setVideoError(
+              'Video decoding failed mid-stream due to a corrupted chunk or codec glitch. Tap Retry to reload from the last position.',
+            );
+          } else if (errCode === 4) {
+            setVideoError(
+              'Could not play this video format or stream in the browser. For MKV/AVI with non-browser codecs (AC3/DTS/HEVC), try Edge/Chrome, Download / Open Raw, or remux to MP4.',
+            );
+          } else {
+            setVideoError(
+              mediaErr?.message
+                ? `Stream error (${mediaErr.message}). Tap Retry to reconnect.`
+                : 'Playback stream encountered an error. Tap Retry to reconnect.',
+            );
+          }
         }}
       />
+
+      {/* Reconnecting Toast */}
+      {reconnectingAttempt !== null && !videoError && !isMini && (
+        <div
+          className="glass-panel"
+          style={{
+            position: 'absolute',
+            top: 70,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            padding: '7px 16px',
+            borderRadius: 999,
+            fontSize: 13,
+            fontWeight: 600,
+            color: '#fda4af',
+            pointerEvents: 'none',
+            zIndex: 52,
+          }}
+        >
+          Reconnecting stream ({reconnectingAttempt}/3)…
+        </div>
+      )}
 
       {/* Subtitle Overlay */}
       {!isMini && activeCues.length > 0 && (
@@ -1198,9 +1312,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         >
           <div style={{ fontWeight: 600, marginBottom: 8, color: '#fda4af' }}>Playback Issue</div>
           <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 14 }}>{videoError}</div>
-          <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: 10 }}>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                retryCountRef.current = 0;
+                triggerReconnect(failedAtTime);
+              }}
+            >
+              {failedAtTime > 1 ? `Retry from ${formatTime(failedAtTime)}` : 'Retry Stream'}
+            </button>
             {resolvedUrl && (
-              <a className="btn btn-primary" href={resolvedUrl} download={entry.name} target="_blank" rel="noreferrer">
+              <a className="btn" href={resolvedUrl} download={entry.name} target="_blank" rel="noreferrer">
                 Download / Open Raw
               </a>
             )}
