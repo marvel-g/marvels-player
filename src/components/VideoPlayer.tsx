@@ -494,6 +494,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.clearInterval(timer);
   }, [entry.id, duration]);
 
+  // Sleep timer countdown & stall recovery watchdog (auto-recovers silently hung sockets)
+  React.useEffect(() => {
+    if (!isPlaying || !isBuffering || videoError || drivePreviewUrl || viewMode === 'mini') return;
+    if (!resolvedUrl || resolvedUrl.startsWith('blob:')) return;
+    const snapTime = lastValidTimeRef.current;
+    const stallTimer = window.setTimeout(() => {
+      const v = videoRef.current;
+      if (!v || v.paused || videoError || drivePreviewUrl) return;
+      if (Math.abs(v.currentTime - snapTime) < 0.2 && retryCountRef.current < 5) {
+        retryCountRef.current += 1;
+        triggerReconnect(Math.max(lastValidTimeRef.current, v.currentTime), retryCountRef.current);
+      }
+    }, 15000);
+    return () => window.clearTimeout(stallTimer);
+  }, [isPlaying, isBuffering, currentTime, videoError, drivePreviewUrl, viewMode, resolvedUrl, triggerReconnect]);
+
   // Sleep timer countdown
   React.useEffect(() => {
     if (sleepRemainingSec === null) return;
@@ -1299,25 +1315,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           if (entryIdRef.current !== currentEntryId) return;
 
-          // Do not auto-retry hard client/permission errors (400-404)
+          // Do not auto-retry hard client/permission errors (400-404) or files whose bytes streamed 200/206 but codec is unsupported
           const hardClientError = probeStatus >= 400 && probeStatus < 500;
+          const codecUnsupported = !hasLoadedMetadataRef.current && (probeStatus === 200 || probeStatus === 206) && errCode === 4;
 
-          // Auto-reconnect transient mid-stream drops or network errors up to 3 times
+          // Auto-reconnect transient mid-stream drops or network errors up to 5 times (~15s backoff window)
           if (
             !hardClientError &&
-            (hasLoadedMetadataRef.current || errCode === 2) &&
-            retryCountRef.current < 3 &&
+            !codecUnsupported &&
+            (hasLoadedMetadataRef.current || errCode === 2 || errCode === 4) &&
+            retryCountRef.current < 5 &&
             resolvedUrl &&
             !resolvedUrl.startsWith('blob:')
           ) {
             retryCountRef.current += 1;
             const attempt = retryCountRef.current;
+            const delays = [800, 1500, 2500, 4000, 6000];
+            const waitMs = delays[attempt - 1] ?? 4000;
             setReconnectingAttempt(attempt);
             setIsBuffering(true);
             if (retryTimerRef.current) window.clearTimeout(retryTimerRef.current);
             retryTimerRef.current = window.setTimeout(() => {
               triggerReconnect(resumeAt, attempt);
-            }, attempt * 900);
+            }, waitMs);
             return;
           }
 
@@ -1422,7 +1442,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             zIndex: 52,
           }}
         >
-          Reconnecting stream ({reconnectingAttempt}/3)…
+          Reconnecting stream ({reconnectingAttempt}/5)…
         </div>
       )}
 

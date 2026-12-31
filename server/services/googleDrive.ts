@@ -503,7 +503,7 @@ function organizeDriveEntries(
   };
 }
 
-const MAX_GDRIVE_CHUNK_BYTES = 32 * 1024 * 1024;
+const DOWNLOAD_CACHE_TTL_MS = 25 * 60 * 1000;
 
 class DriveQuotaError extends Error {
   readonly statusCode = 429;
@@ -518,19 +518,7 @@ class DriveQuotaError extends Error {
 }
 
 function normalizeDriveRange(rangeHeader?: string): string | undefined {
-  if (!rangeHeader) return undefined;
-  const match = rangeHeader.trim().match(/^bytes=(\d+)-(\d*)$/i);
-  if (!match) return rangeHeader;
-  const start = Number(match[1]);
-  if (!Number.isFinite(start) || start < 0) return rangeHeader;
-  if (!match[2]) {
-    return `bytes=${start}-${start + MAX_GDRIVE_CHUNK_BYTES - 1}`;
-  }
-  const end = Number(match[2]);
-  if (!Number.isFinite(end) || end < start || end - start + 1 > MAX_GDRIVE_CHUNK_BYTES) {
-    return `bytes=${start}-${start + MAX_GDRIVE_CHUNK_BYTES - 1}`;
-  }
-  return rangeHeader;
+  return rangeHeader || undefined;
 }
 
 async function fetchFollowRedirectsWithCookies(
@@ -630,7 +618,7 @@ async function resolvePublicDownloadRequest(
       downloadUrlCache.set(fileId, {
         url: first.finalUrl || initialUrl,
         cookieHeader: first.cookieHeader || undefined,
-        expiresAt: Date.now() + 10 * 60 * 1000,
+        expiresAt: Date.now() + DOWNLOAD_CACHE_TTL_MS,
       });
     }
     return firstResp;
@@ -660,7 +648,7 @@ async function resolvePublicDownloadRequest(
     downloadUrlCache.set(fileId, {
       url: actionUrl.toString(),
       cookieHeader: cookieHeader || undefined,
-      expiresAt: Date.now() + 10 * 60 * 1000,
+      expiresAt: Date.now() + DOWNLOAD_CACHE_TTL_MS,
     });
 
     const { response } = await fetchFollowRedirectsWithCookies(actionUrl.toString(), confirmedHeaders, cookieHeader);
@@ -686,6 +674,11 @@ async function resolvePublicDownloadRequest(
       throw new DriveQuotaError(`Google Drive error: ${caption}`, fileId);
     }
     throw new Error(`Google Drive error: ${caption}`);
+  }
+
+  const plainText = decodeHtmlEntities(html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '));
+  if (/too many users have viewed or downloaded|download quota exceeded|can't view or download this file/i.test(plainText)) {
+    throw new DriveQuotaError('Google Drive temporary download quota exceeded for this file.', fileId);
   }
 
   throw new Error(

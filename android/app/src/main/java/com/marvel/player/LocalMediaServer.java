@@ -1479,7 +1479,7 @@ public class LocalMediaServer {
         }
     }
 
-    private static final long MAX_GDRIVE_CHUNK_BYTES = 32L * 1024L * 1024L;
+    private static final long DRIVE_CACHE_TTL_MS = 25L * 60L * 1000L;
 
     private static class DriveQuotaException extends IOException {
         final String previewUrl;
@@ -1490,21 +1490,7 @@ public class LocalMediaServer {
     }
 
     private static String normalizeDriveRange(String rangeHeader) {
-        if (rangeHeader == null || rangeHeader.isEmpty()) return null;
-        Matcher m = Pattern.compile("^bytes=(\\d+)-(\\d*)$", Pattern.CASE_INSENSITIVE).matcher(rangeHeader.trim());
-        if (!m.matches()) return rangeHeader;
-        try {
-            long start = Long.parseLong(m.group(1));
-            String endGroup = m.group(2);
-            if (endGroup == null || endGroup.isEmpty()) {
-                return "bytes=" + start + "-" + (start + MAX_GDRIVE_CHUNK_BYTES - 1L);
-            }
-            long end = Long.parseLong(endGroup);
-            if (end < start || (end - start + 1L) > MAX_GDRIVE_CHUNK_BYTES) {
-                return "bytes=" + start + "-" + (start + MAX_GDRIVE_CHUNK_BYTES - 1L);
-            }
-        } catch (NumberFormatException ignored) {}
-        return rangeHeader;
+        return (rangeHeader != null && !rangeHeader.isEmpty()) ? rangeHeader : null;
     }
 
     private void handleGDriveStream(String fileId, Map<String, String> query, Map<String, String> headers, OutputStream out) throws Exception {
@@ -1573,8 +1559,12 @@ public class LocalMediaServer {
         } else {
             conn = openPublicDriveDownload(fileId, null);
         }
-        String raw = readAllUtf8(conn.getInputStream());
-        sendText(out, 200, "text/vtt; charset=utf-8", convertToWebVtt(raw, getExtension(name)));
+        try {
+            String raw = readAllUtf8(conn.getInputStream());
+            sendText(out, 200, "text/vtt; charset=utf-8", convertToWebVtt(raw, getExtension(name)));
+        } finally {
+            conn.disconnect();
+        }
     }
 
     private HttpURLConnection openPublicDriveDownload(String fileId, String rangeHeader) throws Exception {
@@ -1594,7 +1584,7 @@ public class LocalMediaServer {
         String ct = first.getContentType();
         if (ct == null || !ct.toLowerCase(Locale.US).contains("text/html")) {
             if (first.getResponseCode() < 400) {
-                driveCache.put(fileId, new ResolvedDownload(first.getURL().toString(), null, System.currentTimeMillis() + 600_000));
+                driveCache.put(fileId, new ResolvedDownload(first.getURL().toString(), null, System.currentTimeMillis() + DRIVE_CACHE_TTL_MS));
             }
             return first;
         }
@@ -1622,7 +1612,7 @@ public class LocalMediaServer {
                 sep = '&';
             }
             String confirmedUrl = action.toString();
-            driveCache.put(fileId, new ResolvedDownload(confirmedUrl, cookieStr, System.currentTimeMillis() + 600_000));
+            driveCache.put(fileId, new ResolvedDownload(confirmedUrl, cookieStr, System.currentTimeMillis() + DRIVE_CACHE_TTL_MS));
             return openConnFollowAll(confirmedUrl, "", cookieStr, rangeHeader);
         }
 
@@ -1634,6 +1624,13 @@ public class LocalMediaServer {
                 throw new DriveQuotaException("Google Drive error: " + caption, fileId);
             }
             throw new IOException("Google Drive error: " + caption);
+        }
+
+        String plainHtml = decodeHtml(html.replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ")).toLowerCase(Locale.US);
+        if (plainHtml.contains("too many users have viewed or downloaded") ||
+            plainHtml.contains("download quota exceeded") ||
+            plainHtml.contains("can't view or download this file")) {
+            throw new DriveQuotaException("Google Drive temporary download quota exceeded for this file.", fileId);
         }
 
         throw new IOException("Google Drive returned HTML instead of video bytes. Check link permissions.");
@@ -2118,7 +2115,7 @@ public class LocalMediaServer {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setInstanceFollowRedirects(true);
         conn.setConnectTimeout(15000);
-        conn.setReadTimeout(45000);
+        conn.setReadTimeout(60000);
         conn.setRequestProperty("User-Agent", BROWSER_UA);
         if (bearerToken != null && !bearerToken.isEmpty()) {
             conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
@@ -2142,34 +2139,41 @@ public class LocalMediaServer {
     }
 
     private void proxyUpstreamConnection(HttpURLConnection conn, String fallbackMime, OutputStream out) throws IOException {
-        int status = conn.getResponseCode();
-        InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-        String ct = conn.getContentType();
-        if (ct == null || "application/octet-stream".equals(ct) || "binary/octet-stream".equals(ct)) {
-            ct = fallbackMime;
-        }
-        StringBuilder hdr = new StringBuilder();
-        String reason = status == 206 ? "Partial Content" : status == 200 ? "OK" : "Response";
-        hdr.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n");
-        hdr.append(corsHeaders());
-        hdr.append("Content-Type: ").append(ct).append("\r\n");
-        hdr.append("Accept-Ranges: bytes\r\n");
-        long cl = conn.getContentLengthLong();
-        if (cl >= 0) hdr.append("Content-Length: ").append(cl).append("\r\n");
-        String cr = conn.getHeaderField("Content-Range");
-        if (cr != null) hdr.append("Content-Range: ").append(cr).append("\r\n");
-        hdr.append("Connection: close\r\n\r\n");
-        out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
-
-        if (stream != null) {
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = stream.read(buf)) >= 0) {
-                out.write(buf, 0, n);
+        InputStream stream = null;
+        try {
+            int status = conn.getResponseCode();
+            stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String ct = conn.getContentType();
+            if (ct == null || "application/octet-stream".equals(ct) || "binary/octet-stream".equals(ct)) {
+                ct = fallbackMime;
             }
-            stream.close();
+            StringBuilder hdr = new StringBuilder();
+            String reason = status == 206 ? "Partial Content" : status == 200 ? "OK" : "Response";
+            hdr.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n");
+            hdr.append(corsHeaders());
+            hdr.append("Content-Type: ").append(ct).append("\r\n");
+            hdr.append("Accept-Ranges: bytes\r\n");
+            long cl = conn.getContentLengthLong();
+            if (cl >= 0) hdr.append("Content-Length: ").append(cl).append("\r\n");
+            String cr = conn.getHeaderField("Content-Range");
+            if (cr != null) hdr.append("Content-Range: ").append(cr).append("\r\n");
+            hdr.append("Connection: close\r\n\r\n");
+            out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+
+            if (stream != null) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = stream.read(buf)) >= 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            out.flush();
+        } finally {
+            if (stream != null) {
+                try { stream.close(); } catch (Exception ignored) {}
+            }
+            conn.disconnect();
         }
-        out.flush();
     }
 
     private void sendUnknownSizeStream(OutputStream out, String mime, InputStream is) throws IOException {
