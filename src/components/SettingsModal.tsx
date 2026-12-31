@@ -99,6 +99,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>Video Player Orientation</div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                Default screen orientation when opening a video (you can also switch inside the player)
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {(['auto', 'portrait', 'landscape'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`btn ${(draft.playerOrientation || 'auto') === mode ? 'btn-primary' : ''}`}
+                  style={{ padding: '6px 10px', fontSize: 12, textTransform: 'capitalize' }}
+                  onClick={() => setDraft({ ...draft, playerOrientation: mode })}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <div style={{ fontSize: 13, fontWeight: 500 }}>Skip Forward / Backward Interval</div>

@@ -23,6 +23,7 @@ import {
   SkipBack,
   SkipForward,
   Sliders,
+  Smartphone,
   Star,
   Subtitles,
   Volume2,
@@ -40,6 +41,7 @@ import type {
   WatchProgress,
 } from '../types';
 import { decorateStreamUrl, searchWebSubtitles } from '../utils/api';
+import { applyAppOrientation } from '../utils/nativeAndroid';
 import {
   loadAudioSettings,
   loadBookmarksMap,
@@ -179,6 +181,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [resumeBanner, setResumeBanner] = React.useState<number | null>(null);
   const [ambientColor, setAmbientColor] = React.useState('rgba(239, 68, 68, 0.26)');
   const [hlsLevelLabel, setHlsLevelLabel] = React.useState('');
+  const [screenOrientation, setScreenOrientation] = React.useState<'auto' | 'portrait' | 'landscape'>(
+    config.playerOrientation || 'auto',
+  );
+  const [isLandscapeViewport, setIsLandscapeViewport] = React.useState(
+    () => typeof window !== 'undefined' && window.innerWidth > window.innerHeight,
+  );
 
   // Panning state when zoomed
   const dragPanRef = React.useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
@@ -544,6 +552,70 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
+
+  // Track viewport orientation & apply preferred screen orientation in Stage/Theater mode
+  React.useEffect(() => {
+    const syncViewport = () => {
+      setIsLandscapeViewport(window.innerWidth > window.innerHeight);
+    };
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (viewMode === 'mini') {
+      applyAppOrientation('auto');
+      return;
+    }
+    const mode = screenOrientation;
+    applyAppOrientation(mode);
+    return () => {
+      applyAppOrientation('auto');
+    };
+  }, [viewMode, screenOrientation]);
+
+  React.useEffect(() => {
+    setScreenOrientation(config.playerOrientation || 'auto');
+  }, [config.playerOrientation]);
+
+  const setPlayerOrientation = React.useCallback(
+    (mode: 'auto' | 'portrait' | 'landscape') => {
+      setScreenOrientation(mode);
+      applyAppOrientation(mode);
+      showOsd(
+        mode === 'landscape'
+          ? 'Landscape Orientation'
+          : mode === 'portrait'
+            ? 'Portrait Orientation'
+            : 'Auto Orientation',
+      );
+    },
+    [showOsd],
+  );
+
+  const toggleLandscapePortrait = React.useCallback(() => {
+    const currentlyLandscape =
+      screenOrientation === 'landscape' || (screenOrientation === 'auto' && isLandscapeViewport);
+    setPlayerOrientation(currentlyLandscape ? 'portrait' : 'landscape');
+  }, [screenOrientation, isLandscapeViewport, setPlayerOrientation]);
+
+  const toggleControlsOverlay = React.useCallback(() => {
+    if (viewMode === 'mini') return;
+    if (activeDrawer) {
+      setActiveDrawer(null);
+      return;
+    }
+    if (controlsVisible && isPlaying) {
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      setControlsVisible(false);
+    } else {
+      bumpControls();
+    }
+  }, [viewMode, activeDrawer, controlsVisible, isPlaying, bumpControls]);
 
   const togglePlay = React.useCallback(() => {
     const v = videoRef.current;
@@ -914,9 +986,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   return (
     <div
       ref={containerRef}
-      onMouseMove={bumpControls}
+      onPointerMove={(e) => {
+        if (e.pointerType === 'mouse') bumpControls();
+      }}
       onMouseLeave={() => {
         if (isPlaying && !activeDrawer) setControlsVisible(false);
+      }}
+      onClick={() => {
+        if (!isMini) toggleControlsOverlay();
       }}
       style={
         isMini
@@ -974,11 +1051,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }}
         onClick={(e) => {
           e.stopPropagation();
-          if (activeDrawer) {
-            setActiveDrawer(null);
-            return;
-          }
-          if (!isMini) togglePlay();
+          if (!isMini) toggleControlsOverlay();
         }}
         onDoubleClick={() => {
           if (!isMini) toggleFullscreen();
@@ -1447,6 +1520,40 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* Full Stage / Theater Controls */}
       {!isMini && (
         <>
+          {/* Center Play / Pause Quick Overlay when controls are visible */}
+          {(controlsVisible || !isPlaying) && !isBuffering && !videoError && !activeDrawer && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                togglePlay();
+                bumpControls();
+              }}
+              aria-label={isPlaying ? 'Pause Video' : 'Play Video'}
+              style={{
+                position: 'absolute',
+                left: '50%',
+                top: '50%',
+                transform: 'translate(-50%, -50%)',
+                width: 66,
+                height: 66,
+                borderRadius: '50%',
+                border: '1px solid rgba(255,255,255,0.28)',
+                background: 'rgba(10, 12, 18, 0.72)',
+                backdropFilter: 'blur(8px)',
+                color: '#fff',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+                zIndex: 28,
+                boxShadow: '0 10px 30px rgba(0, 0, 0, 0.6)',
+              }}
+            >
+              {isPlaying ? <Pause size={28} /> : <Play size={28} style={{ marginLeft: 3 }} />}
+            </button>
+          )}
+
           {/* Top Gradient Bar */}
           <div
             style={{
@@ -1465,6 +1572,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               transition: 'opacity 0.22s ease',
               zIndex: 30,
             }}
+            onClick={(e) => e.stopPropagation()}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
               <button
@@ -1570,6 +1678,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             adjustments={adjustments}
             onChangeAdjustments={setAdjustments}
             onResetAdjustments={() => setAdjustments(DEFAULT_ADJUSTMENTS)}
+            screenOrientation={screenOrientation}
+            onSetScreenOrientation={setPlayerOrientation}
             currentTime={currentTime}
             duration={duration}
             loopA={loopA}
@@ -1900,7 +2010,31 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 </button>
 
                 <button
-                  className="btn btn-ghost btn-icon"
+                  type="button"
+                  className={`btn btn-ghost ${screenOrientation !== 'auto' ? 'btn-primary' : ''}`}
+                  style={{ padding: '6px 9px', fontSize: 11.5 }}
+                  onClick={toggleLandscapePortrait}
+                  title="Switch Screen Orientation (Portrait / Landscape)"
+                >
+                  <Smartphone
+                    size={15}
+                    style={{
+                      transform:
+                        screenOrientation === 'landscape' || (screenOrientation === 'auto' && isLandscapeViewport)
+                          ? 'rotate(90deg)'
+                          : 'none',
+                      transition: 'transform 0.18s ease',
+                    }}
+                  />
+                  <span>
+                    {screenOrientation === 'landscape' || (screenOrientation === 'auto' && isLandscapeViewport)
+                      ? 'Portrait'
+                      : 'Landscape'}
+                  </span>
+                </button>
+
+                <button
+                  className="btn btn-ghost btn-icon desktop-only"
                   onClick={() => onChangeViewMode('mini')}
                   title="Mini-Player (keep playing while browsing)"
                 >
@@ -1908,7 +2042,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 </button>
 
                 <button
-                  className={`btn btn-ghost btn-icon ${viewMode === 'theater' ? 'btn-primary' : ''}`}
+                  className={`btn btn-ghost btn-icon desktop-only ${viewMode === 'theater' ? 'btn-primary' : ''}`}
                   onClick={() => onChangeViewMode(viewMode === 'theater' ? 'stage' : 'theater')}
                   title="Theater Mode (T)"
                 >

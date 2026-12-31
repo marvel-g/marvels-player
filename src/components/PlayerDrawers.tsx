@@ -70,6 +70,8 @@ interface PlayerDrawersProps {
   adjustments: VideoAdjustments;
   onChangeAdjustments: (next: VideoAdjustments) => void;
   onResetAdjustments: () => void;
+  screenOrientation: 'auto' | 'portrait' | 'landscape';
+  onSetScreenOrientation: (mode: 'auto' | 'portrait' | 'landscape') => void;
   // Tools (A-B, Bookmarks, Sleep)
   currentTime: number;
   duration: number;
@@ -710,6 +712,22 @@ export const PlayerDrawers: React.FC<PlayerDrawersProps> = (props) => {
 
       {drawer === 'picture' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
+          <div>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>Screen Orientation</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+              {(['auto', 'portrait', 'landscape'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  className={`btn ${props.screenOrientation === mode ? 'btn-primary' : ''}`}
+                  style={{ padding: '6px 6px', fontSize: 11.5, textTransform: 'capitalize' }}
+                  onClick={() => props.onSetScreenOrientation(mode)}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>Aspect / Fit Mode</div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>

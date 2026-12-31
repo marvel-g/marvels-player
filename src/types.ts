@@ -118,4 +118,5 @@ export interface PlayerConfig {
   autoResume: boolean;
   ambientMode: boolean;
   holdSpaceFor2x: boolean;
+  playerOrientation: 'auto' | 'landscape' | 'portrait';
 }

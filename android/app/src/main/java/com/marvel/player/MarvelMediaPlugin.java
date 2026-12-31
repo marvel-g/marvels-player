@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
@@ -319,6 +320,31 @@ public class MarvelMediaPlugin extends Plugin {
             for (File c : children) deleteRecursive(c);
         }
         f.delete();
+    }
+
+    @PluginMethod
+    public void setOrientation(PluginCall call) {
+        String orientation = call.getString("orientation", "auto");
+        Activity activity = getActivity();
+        if (activity == null) {
+            JSObject ret = new JSObject();
+            ret.put("applied", false);
+            call.resolve(ret);
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            if ("landscape".equalsIgnoreCase(orientation)) {
+                activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            } else if ("portrait".equalsIgnoreCase(orientation)) {
+                activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            } else {
+                activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            }
+            JSObject ret = new JSObject();
+            ret.put("applied", true);
+            ret.put("orientation", orientation);
+            call.resolve(ret);
+        });
     }
 
     private String resolveTreeDisplayName(Uri treeUri) {

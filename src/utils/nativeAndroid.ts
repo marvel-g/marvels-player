@@ -4,6 +4,10 @@ import type { MediaSource } from '../types';
 export interface MarvelMediaPluginInterface {
   pickFolder(options?: { name?: string }): Promise<{ source: MediaSource; sources: MediaSource[] }>;
   requestStoragePermission(): Promise<{ granted: boolean; requested?: boolean }>;
+  setOrientation(options: { orientation: 'auto' | 'landscape' | 'portrait' }): Promise<{
+    applied: boolean;
+    orientation?: string;
+  }>;
   installOtaUpdate(options: {
     bundleUrl?: string;
     apkUrl?: string;
@@ -21,4 +25,28 @@ export function isAndroidNative(): boolean {
 
 export function getApiBaseUrl(): string {
   return isAndroidNative() ? 'http://127.0.0.1:4173' : '';
+}
+
+export async function applyAppOrientation(orientation: 'auto' | 'landscape' | 'portrait'): Promise<void> {
+  if (isAndroidNative()) {
+    try {
+      await MarvelMedia.setOrientation({ orientation });
+      return;
+    } catch {
+      // Fallback to web ScreenOrientation API below
+    }
+  }
+  try {
+    const scr = window.screen as Screen & {
+      orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+    };
+    if (!scr?.orientation) return;
+    if (orientation === 'auto') {
+      scr.orientation.unlock?.();
+    } else if (scr.orientation.lock) {
+      await scr.orientation.lock(orientation === 'landscape' ? 'landscape' : 'portrait');
+    }
+  } catch {
+    // Web browsers outside fullscreen ignore screen.orientation.lock
+  }
 }

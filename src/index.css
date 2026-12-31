@@ -289,6 +289,9 @@ input[type='range'].pro-slider::-webkit-slider-thumb:hover {
 }
 
 @media (max-width: 900px) {
+  .desktop-only {
+    display: none !important;
+  }
   .app-shell,
   .app-shell.sidebar-collapsed {
     grid-template-columns: 1fr;

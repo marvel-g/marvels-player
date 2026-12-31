@@ -207,6 +207,7 @@ export const DEFAULT_CONFIG: PlayerConfig = {
   autoResume: true,
   ambientMode: true,
   holdSpaceFor2x: true,
+  playerOrientation: 'auto',
 };
 
 export const DEFAULT_SUB_STYLE: SubtitleStyle = {
