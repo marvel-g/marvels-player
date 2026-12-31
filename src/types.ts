@@ -110,9 +110,18 @@ export interface AudioSettings {
   eqGains: number[];    // dB (-12..+12)
 }
 
+export interface GoogleAuthUser {
+  email: string;
+  name?: string;
+  picture?: string;
+}
+
 export interface PlayerConfig {
   gdriveApiKey: string;
   gdriveOAuthToken: string;
+  gdriveOAuthExpiresAt?: number;
+  gdriveWebClientId?: string;
+  gdriveAuthUser?: GoogleAuthUser | null;
   skipSeconds: number;
   autoPlayNext: boolean;
   autoResume: boolean;

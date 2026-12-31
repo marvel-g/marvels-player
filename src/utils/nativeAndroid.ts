@@ -8,6 +8,11 @@ export interface MarvelMediaPluginInterface {
     applied: boolean;
     orientation?: string;
   }>;
+  authorizeGoogleDrive(options?: { silent?: boolean; staleToken?: string }): Promise<{
+    accessToken: string;
+    expiresAt: number;
+  }>;
+  signOutGoogleDrive(options?: { token?: string }): Promise<{ signedOut: boolean }>;
   installOtaUpdate(options: {
     bundleUrl?: string;
     apkUrl?: string;

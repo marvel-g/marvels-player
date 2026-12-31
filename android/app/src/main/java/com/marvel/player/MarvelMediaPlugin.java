@@ -14,6 +14,9 @@ import android.provider.DocumentsContract;
 import android.provider.Settings;
 
 import androidx.activity.result.ActivityResult;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.IntentSenderRequest;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
@@ -24,6 +27,11 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.google.android.gms.auth.api.identity.AuthorizationRequest;
+import com.google.android.gms.auth.api.identity.AuthorizationResult;
+import com.google.android.gms.auth.api.identity.ClearTokenRequest;
+import com.google.android.gms.auth.api.identity.Identity;
+import com.google.android.gms.common.api.Scope;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -36,15 +44,52 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 @CapacitorPlugin(name = "MarvelMedia")
 public class MarvelMediaPlugin extends Plugin {
+    private static final List<Scope> DRIVE_SCOPES = Arrays.asList(
+        new Scope("https://www.googleapis.com/auth/drive.readonly"),
+        new Scope("https://www.googleapis.com/auth/userinfo.email"),
+        new Scope("https://www.googleapis.com/auth/userinfo.profile")
+    );
     private static LocalMediaServer sharedServer;
+    private static volatile MarvelMediaPlugin instance;
+
+    private ActivityResultLauncher<IntentSenderRequest> oauthLauncher;
+    private PluginCall pendingOAuthCall;
 
     public static void setServer(LocalMediaServer server) {
         sharedServer = server;
+    }
+
+    @Override
+    public void load() {
+        super.load();
+        instance = this;
+        if (getActivity() != null) {
+            oauthLauncher = getActivity().getActivityResultRegistry().register(
+                "marvel_gdrive_oauth",
+                new ActivityResultContracts.StartIntentSenderForResult(),
+                this::handleOAuthActivityResult
+            );
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (oauthLauncher != null) {
+            oauthLauncher.unregister();
+            oauthLauncher = null;
+        }
+        if (instance == this) instance = null;
+        super.handleOnDestroy();
     }
 
     @PluginMethod
@@ -320,6 +365,172 @@ public class MarvelMediaPlugin extends Plugin {
             for (File c : children) deleteRecursive(c);
         }
         f.delete();
+    }
+
+    @PluginMethod
+    public void authorizeGoogleDrive(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("Android activity unavailable");
+            return;
+        }
+        boolean silentOnly = Boolean.TRUE.equals(call.getBoolean("silent", false));
+        String staleToken = call.getString("staleToken", "");
+
+        Runnable runAuth = () -> {
+            AuthorizationRequest authReq = AuthorizationRequest.builder()
+                .setRequestedScopes(DRIVE_SCOPES)
+                .build();
+
+            Identity.getAuthorizationClient(activity)
+                .authorize(authReq)
+                .addOnSuccessListener(result -> {
+                    if (result.hasResolution()) {
+                        if (silentOnly) {
+                            call.reject("SILENT_AUTH_REQUIRED");
+                            return;
+                        }
+                        if (result.getPendingIntent() == null || oauthLauncher == null) {
+                            call.reject("Google Sign-In consent launcher unavailable");
+                            return;
+                        }
+                        pendingOAuthCall = call;
+                        try {
+                            IntentSenderRequest senderReq = new IntentSenderRequest.Builder(
+                                result.getPendingIntent().getIntentSender()
+                            ).build();
+                            oauthLauncher.launch(senderReq);
+                        } catch (Exception ex) {
+                            pendingOAuthCall = null;
+                            call.reject("Failed to launch Google Sign-In: " + ex.getMessage());
+                        }
+                        return;
+                    }
+
+                    String token = result.getAccessToken();
+                    if (token == null || token.isEmpty()) {
+                        call.reject("Google Sign-In did not return an access token");
+                        return;
+                    }
+                    long expiresAt = System.currentTimeMillis() + 55L * 60L * 1000L;
+                    if (sharedServer != null) {
+                        sharedServer.setOAuthSession(token, expiresAt);
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("accessToken", token);
+                    ret.put("expiresAt", expiresAt);
+                    call.resolve(ret);
+                })
+                .addOnFailureListener(err ->
+                    call.reject("Google Sign-In failed: " + (err != null ? err.getMessage() : "unknown error"))
+                );
+        };
+
+        if (staleToken != null && !staleToken.isEmpty()) {
+            Identity.getAuthorizationClient(activity)
+                .clearToken(ClearTokenRequest.builder().setToken(staleToken).build())
+                .addOnCompleteListener(t -> runAuth.run());
+        } else {
+            runAuth.run();
+        }
+    }
+
+    private void handleOAuthActivityResult(ActivityResult result) {
+        PluginCall call = pendingOAuthCall;
+        pendingOAuthCall = null;
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            call.reject("Google Sign-In cancelled");
+            return;
+        }
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("Android activity unavailable");
+            return;
+        }
+        try {
+            AuthorizationResult authRes = Identity.getAuthorizationClient(activity)
+                .getAuthorizationResultFromIntent(result.getData());
+            String token = authRes.getAccessToken();
+            if (token == null || token.isEmpty()) {
+                call.reject("Google Sign-In did not return an access token");
+                return;
+            }
+            long expiresAt = System.currentTimeMillis() + 55L * 60L * 1000L;
+            if (sharedServer != null) {
+                sharedServer.setOAuthSession(token, expiresAt);
+            }
+            JSObject ret = new JSObject();
+            ret.put("accessToken", token);
+            ret.put("expiresAt", expiresAt);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject("Google Sign-In failed: " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void signOutGoogleDrive(PluginCall call) {
+        String token = call.getString("token", "");
+        if (sharedServer != null) {
+            sharedServer.clearOAuthSession();
+        }
+        Activity activity = getActivity();
+        if (activity != null && token != null && !token.isEmpty()) {
+            Identity.getAuthorizationClient(activity)
+                .clearToken(ClearTokenRequest.builder().setToken(token).build())
+                .addOnCompleteListener(t -> {
+                    JSObject ret = new JSObject();
+                    ret.put("signedOut", true);
+                    call.resolve(ret);
+                });
+            return;
+        }
+        JSObject ret = new JSObject();
+        ret.put("signedOut", true);
+        call.resolve(ret);
+    }
+
+    public static String refreshTokenSilentlyBlocking(String staleToken) {
+        MarvelMediaPlugin plugin = instance;
+        if (plugin == null) return "";
+        Activity activity = plugin.getActivity();
+        if (activity == null) return "";
+
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<String> freshRef = new AtomicReference<>("");
+
+        Runnable trigger = () -> {
+            AuthorizationRequest authReq = AuthorizationRequest.builder()
+                .setRequestedScopes(DRIVE_SCOPES)
+                .build();
+            Identity.getAuthorizationClient(activity)
+                .authorize(authReq)
+                .addOnSuccessListener(res -> {
+                    if (!res.hasResolution() && res.getAccessToken() != null && !res.getAccessToken().isEmpty()) {
+                        String tok = res.getAccessToken();
+                        freshRef.set(tok);
+                        if (sharedServer != null) {
+                            sharedServer.setOAuthSession(tok, System.currentTimeMillis() + 55L * 60L * 1000L);
+                        }
+                    }
+                    latch.countDown();
+                })
+                .addOnFailureListener(err -> latch.countDown());
+        };
+
+        if (staleToken != null && !staleToken.isEmpty()) {
+            Identity.getAuthorizationClient(activity)
+                .clearToken(ClearTokenRequest.builder().setToken(staleToken).build())
+                .addOnCompleteListener(t -> trigger.run());
+        } else {
+            trigger.run();
+        }
+
+        try {
+            latch.await(4, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {}
+        return freshRef.get();
     }
 
     @PluginMethod

@@ -222,6 +222,9 @@ const KEYS = {
 export const DEFAULT_CONFIG: PlayerConfig = {
   gdriveApiKey: '',
   gdriveOAuthToken: '',
+  gdriveOAuthExpiresAt: 0,
+  gdriveWebClientId: '',
+  gdriveAuthUser: null,
   skipSeconds: 10,
   autoPlayNext: true,
   autoResume: true,

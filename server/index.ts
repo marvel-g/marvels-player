@@ -38,19 +38,44 @@ const PORT = Number(process.env.PORT || 4173);
 app.use(cors());
 app.use(express.json());
 
+let activeOAuthToken = '';
+let activeOAuthExpiresAt = 0;
+
 function extractDriveAuth(req: express.Request): DriveAuthOptions {
   const apiKey =
     (req.header('x-gdrive-api-key') || (typeof req.query.apiKey === 'string' ? req.query.apiKey : '') || '').trim() ||
     undefined;
-  const oauthToken =
-    (req.header('x-gdrive-oauth-token') ||
-      (typeof req.query.oauthToken === 'string' ? req.query.oauthToken : '') ||
-      '').trim() || undefined;
+  const reqToken = (
+    req.header('x-gdrive-oauth-token') ||
+    (typeof req.query.oauthToken === 'string' ? req.query.oauthToken : '') ||
+    ''
+  ).trim();
+  const hasFreshSession =
+    Boolean(activeOAuthToken) &&
+    (activeOAuthExpiresAt === 0 || activeOAuthExpiresAt > Date.now() + 30_000);
+  const oauthToken = (hasFreshSession ? activeOAuthToken : reqToken || activeOAuthToken).trim() || undefined;
   return { apiKey, oauthToken };
 }
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, timestamp: Date.now() });
+});
+
+app.get('/api/oauth/session', (_req, res) => {
+  res.json({ signedIn: Boolean(activeOAuthToken), expiresAt: activeOAuthExpiresAt });
+});
+
+app.post('/api/oauth/session', (req, res) => {
+  const { oauthToken, expiresAt } = req.body as { oauthToken?: string; expiresAt?: number };
+  activeOAuthToken = typeof oauthToken === 'string' ? oauthToken.trim() : '';
+  activeOAuthExpiresAt = typeof expiresAt === 'number' ? expiresAt : Date.now() + 55 * 60 * 1000;
+  res.json({ signedIn: Boolean(activeOAuthToken), expiresAt: activeOAuthExpiresAt });
+});
+
+app.delete('/api/oauth/session', (_req, res) => {
+  activeOAuthToken = '';
+  activeOAuthExpiresAt = 0;
+  res.json({ signedIn: false, expiresAt: 0 });
 });
 
 // --- Sources management ---

@@ -1,6 +1,6 @@
 import React from 'react';
-import { Download, KeyRound, Loader2, RefreshCw, Save, X } from 'lucide-react';
-import type { PlayerConfig } from '../types';
+import { CheckCircle2, Download, KeyRound, Loader2, LogIn, LogOut, RefreshCw, Save, ShieldCheck, X } from 'lucide-react';
+import type { GoogleAuthUser, PlayerConfig } from '../types';
 import { APP_VERSION, GITHUB_REPO, NATIVE_VERSION, OTA_BUILD, type OtaManifest } from '../version';
 import { isAndroidNative } from '../utils/nativeAndroid';
 
@@ -14,6 +14,8 @@ interface SettingsModalProps {
   updatingApp: boolean;
   updateError: string | null;
   onUpdateNow: () => void;
+  onGoogleSignIn: (webClientIdOverride?: string) => Promise<{ accessToken: string; expiresAt: number; user: GoogleAuthUser | null }>;
+  onGoogleSignOut: () => Promise<void>;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -26,15 +28,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   updatingApp,
   updateError,
   onUpdateNow,
+  onGoogleSignIn,
+  onGoogleSignOut,
 }) => {
   const [draft, setDraft] = React.useState<PlayerConfig>(config);
   const [updateMsg, setUpdateMsg] = React.useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = React.useState(false);
+  const [signingIn, setSigningIn] = React.useState(false);
+  const [authError, setAuthError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (open) {
       setDraft(config);
       setUpdateMsg(null);
+      setAuthError(null);
     }
   }, [open, config]);
 
@@ -63,40 +70,170 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16, maxHeight: '75vh', overflowY: 'auto' }}>
-          <div style={{ background: 'rgba(255,255,255,0.03)', padding: 14, borderRadius: 12, border: '1px solid var(--border)' }}>
-            <div style={{ fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 7, marginBottom: 8 }}>
-              <KeyRound size={15} color="var(--accent-bright)" /> Google Drive API Credentials (Optional)
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10, lineHeight: 1.45 }}>
-              Leave blank for public &ldquo;Anyone with the link&rdquo; Drive folders. Add an API Key or OAuth Bearer Token
-              to unlock private folders, full file sizes, thumbnails, and high-quota streaming.
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
-              <div>
-                <label style={{ display: 'block', fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 4 }}>
-                  Google Drive API Key
-                </label>
-                <input
-                  className="input-field mono"
-                  type="password"
-                  placeholder="AIzaSy..."
-                  value={draft.gdriveApiKey}
-                  onChange={(e) => setDraft({ ...draft, gdriveApiKey: e.target.value })}
-                />
+          {/* Google Account OAuth One-Tap Section */}
+          <div style={{ background: 'rgba(255,255,255,0.03)', padding: 14, borderRadius: 12, border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 7 }}>
+                <ShieldCheck size={15} color="var(--accent-bright)" /> Google Drive Account (Optional OAuth)
               </div>
-              <div>
-                <label style={{ display: 'block', fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 4 }}>
-                  Google Drive OAuth Access Token (for private folders)
-                </label>
-                <input
-                  className="input-field mono"
-                  type="password"
-                  placeholder="ya29...."
-                  value={draft.gdriveOAuthToken}
-                  onChange={(e) => setDraft({ ...draft, gdriveOAuthToken: e.target.value })}
-                />
-              </div>
+              {draft.gdriveAuthUser && (
+                <span className="badge badge-cyan" style={{ fontSize: 10.5 }}>
+                  <CheckCircle2 size={11} /> Auto-Refresh Active
+                </span>
+              )}
             </div>
+
+            {draft.gdriveAuthUser ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  background: 'rgba(255,255,255,0.04)',
+                  padding: '9px 12px',
+                  borderRadius: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  {draft.gdriveAuthUser.picture && (
+                    <img
+                      src={draft.gdriveAuthUser.picture}
+                      alt=""
+                      style={{ width: 32, height: 32, borderRadius: '50%', objectFit: 'cover' }}
+                    />
+                  )}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {draft.gdriveAuthUser.name || draft.gdriveAuthUser.email}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {draft.gdriveAuthUser.email} · Private &amp; public folders unlocked
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: '6px 10px', fontSize: 12 }}
+                  disabled={signingIn}
+                  onClick={async () => {
+                    setSigningIn(true);
+                    setAuthError(null);
+                    try {
+                      await onGoogleSignOut();
+                      setDraft((d) => ({ ...d, gdriveOAuthToken: '', gdriveOAuthExpiresAt: 0, gdriveAuthUser: null }));
+                    } finally {
+                      setSigningIn(false);
+                    }
+                  }}
+                >
+                  <LogOut size={13} /> Sign Out
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                  Sign in with your Google account to stream with your own Drive quota (auto-refreshes silently before expiry)
+                  and unlock private folders. If you skip signing in, public links still stream and fall back to Drive Cloud Player.
+                </div>
+
+                {!isAndroidNative() && (
+                  <div>
+                    <label style={{ display: 'block', fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 4 }}>
+                      Google OAuth Web Client ID (for localhost/web sign-in)
+                    </label>
+                    <input
+                      className="input-field mono"
+                      type="text"
+                      placeholder="123456789-xxxx.apps.googleusercontent.com"
+                      value={draft.gdriveWebClientId || ''}
+                      onChange={(e) => setDraft({ ...draft, gdriveWebClientId: e.target.value })}
+                    />
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={signingIn}
+                    onClick={async () => {
+                      setSigningIn(true);
+                      setAuthError(null);
+                      try {
+                        const res = await onGoogleSignIn(draft.gdriveWebClientId);
+                        setDraft((d) => ({
+                          ...d,
+                          gdriveOAuthToken: res.accessToken,
+                          gdriveOAuthExpiresAt: res.expiresAt,
+                          gdriveAuthUser: res.user,
+                        }));
+                      } catch (err) {
+                        setAuthError(err instanceof Error ? err.message : 'Google sign-in failed');
+                      } finally {
+                        setSigningIn(false);
+                      }
+                    }}
+                  >
+                    {signingIn ? (
+                      <>
+                        <Loader2 size={14} /> Signing in...
+                      </>
+                    ) : (
+                      <>
+                        <LogIn size={14} /> Sign in with Google
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {authError && (
+              <div style={{ fontSize: 11.5, color: '#fda4af', background: 'rgba(244,63,94,0.12)', padding: '6px 9px', borderRadius: 8 }}>
+                {authError}
+              </div>
+            )}
+
+            <details style={{ marginTop: 2 }}>
+              <summary style={{ cursor: 'pointer', fontSize: 11.5, color: 'var(--text-muted)', userSelect: 'none' }}>
+                <KeyRound size={12} style={{ verticalAlign: '-2px', marginRight: 5 }} />
+                Advanced: Manual API Key, Bearer Token &amp; Cloud Setup
+              </summary>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 9, marginTop: 10 }}>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45, background: 'rgba(0,0,0,0.22)', padding: '8px 10px', borderRadius: 8 }}>
+                  <strong>Google Cloud OAuth Setup:</strong> Enable <em>Google Drive API</em> (<code className="mono">drive.readonly</code>).
+                  For Android, add an Android OAuth Client ID for <code className="mono">com.marvel.player</code> (SHA-1: <code className="mono">21:1F:46:E3:6A:22:D4:A6:8B:C0:95:75:5F:49:D9:41:DC:5F:D0:36</code>).
+                  For localhost, add <code className="mono">http://localhost:4173</code> as an Authorized JS Origin on a Web Client ID.
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 4 }}>
+                    Google Drive API Key (Optional)
+                  </label>
+                  <input
+                    className="input-field mono"
+                    type="password"
+                    placeholder="AIzaSy..."
+                    value={draft.gdriveApiKey}
+                    onChange={(e) => setDraft({ ...draft, gdriveApiKey: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 4 }}>
+                    Manual OAuth Access Token Override
+                  </label>
+                  <input
+                    className="input-field mono"
+                    type="password"
+                    placeholder="ya29...."
+                    value={draft.gdriveOAuthToken}
+                    onChange={(e) => setDraft({ ...draft, gdriveOAuthToken: e.target.value })}
+                  />
+                </div>
+              </div>
+            </details>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>

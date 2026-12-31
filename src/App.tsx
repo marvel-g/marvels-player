@@ -47,6 +47,12 @@ import {
   searchLocalSource,
 } from './utils/api';
 import { isAndroidNative, MarvelMedia } from './utils/nativeAndroid';
+import {
+  refreshGoogleTokenSilently,
+  signInWithGoogle,
+  signOutGoogle,
+  syncOAuthSessionToServer,
+} from './utils/googleAuth';
 import { NATIVE_VERSION, type OtaManifest } from './version';
 import {
   browserFolderToSource,
@@ -118,6 +124,89 @@ export const App: React.FC = () => {
   const [availableUpdate, setAvailableUpdate] = React.useState<OtaManifest | null>(null);
   const [updatingApp, setUpdatingApp] = React.useState(false);
   const [updateError, setUpdateError] = React.useState<string | null>(null);
+
+  const configRef = React.useRef(config);
+  configRef.current = config;
+
+  const updateConfig = React.useCallback((updater: (prev: PlayerConfig) => PlayerConfig) => {
+    setConfig((prev) => {
+      const next = updater(prev);
+      saveConfig(next);
+      return next;
+    });
+  }, []);
+
+  const handleRefreshOAuth = React.useCallback(
+    async (staleToken?: string): Promise<string | null> => {
+      const res = await refreshGoogleTokenSilently(configRef.current, staleToken);
+      if (!res) return null;
+      updateConfig((prev) => ({
+        ...prev,
+        gdriveOAuthToken: res.accessToken,
+        gdriveOAuthExpiresAt: res.expiresAt,
+        gdriveAuthUser: res.user ?? prev.gdriveAuthUser,
+      }));
+      return res.accessToken;
+    },
+    [updateConfig],
+  );
+
+  const handleGoogleSignIn = React.useCallback(
+    async (webClientIdOverride?: string) => {
+      const cfg = webClientIdOverride !== undefined
+        ? { ...configRef.current, gdriveWebClientId: webClientIdOverride }
+        : configRef.current;
+      const res = await signInWithGoogle(cfg);
+      updateConfig((prev) => ({
+        ...prev,
+        ...(webClientIdOverride !== undefined ? { gdriveWebClientId: webClientIdOverride } : {}),
+        gdriveOAuthToken: res.accessToken,
+        gdriveOAuthExpiresAt: res.expiresAt,
+        gdriveAuthUser: res.user,
+      }));
+      return res;
+    },
+    [updateConfig],
+  );
+
+  const handleGoogleSignOut = React.useCallback(async () => {
+    await signOutGoogle(configRef.current);
+    updateConfig((prev) => ({
+      ...prev,
+      gdriveOAuthToken: '',
+      gdriveOAuthExpiresAt: 0,
+      gdriveAuthUser: null,
+    }));
+  }, [updateConfig]);
+
+  // Proactive silent Google OAuth token refresh (~8 min before 1h expiry + wake from background)
+  React.useEffect(() => {
+    if (config.gdriveOAuthToken) {
+      syncOAuthSessionToServer(config.gdriveOAuthToken, config.gdriveOAuthExpiresAt || 0);
+    }
+    if (!config.gdriveAuthUser) return;
+
+    const msLeft = (config.gdriveOAuthExpiresAt || 0) - Date.now();
+    const refreshIn = msLeft <= 8 * 60 * 1000 ? 1000 : Math.max(30_000, msLeft - 8 * 60 * 1000);
+    const timer = window.setTimeout(() => {
+      handleRefreshOAuth();
+    }, refreshIn);
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        const remaining = (configRef.current.gdriveOAuthExpiresAt || 0) - Date.now();
+        if (remaining <= 10 * 60 * 1000) {
+          handleRefreshOAuth();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [config.gdriveAuthUser, config.gdriveOAuthExpiresAt, config.gdriveOAuthToken, handleRefreshOAuth]);
 
   const runUpdateCheck = React.useCallback(async (showUpToDateMsg = false): Promise<string> => {
     try {
@@ -1565,6 +1654,7 @@ export const App: React.FC = () => {
               }
               shuffle={shuffle}
               onToggleShuffle={() => setShuffle((s) => !s)}
+              onRefreshOAuth={handleRefreshOAuth}
             />
           </div>
         )}
@@ -1622,12 +1712,15 @@ export const App: React.FC = () => {
         onSave={(next) => {
           setConfig(next);
           saveConfig(next);
+          syncOAuthSessionToServer(next.gdriveOAuthToken, next.gdriveOAuthExpiresAt || 0);
         }}
         onCheckUpdates={() => runUpdateCheck(true)}
         availableUpdate={availableUpdate}
         updatingApp={updatingApp}
         updateError={updateError}
         onUpdateNow={handleUpdateNow}
+        onGoogleSignIn={handleGoogleSignIn}
+        onGoogleSignOut={handleGoogleSignOut}
       />
 
       {/* OTA Update Prompt */}

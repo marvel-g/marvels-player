@@ -72,6 +72,7 @@ interface VideoPlayerProps {
   onCycleRepeat: () => void;
   shuffle: boolean;
   onToggleShuffle: () => void;
+  onRefreshOAuth?: (staleToken?: string) => Promise<string | null>;
 }
 
 const DEFAULT_ADJUSTMENTS: VideoAdjustments = {
@@ -109,6 +110,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onCycleRepeat,
   shuffle,
   onToggleShuffle,
+  onRefreshOAuth,
 }) => {
   const containerRef = React.useRef<HTMLDivElement>(null);
   const videoRef = React.useRef<HTMLVideoElement>(null);
@@ -130,6 +132,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [videoError, setVideoError] = React.useState<string | null>(null);
   const entryIdRef = React.useRef(entry.id);
   entryIdRef.current = entry.id;
+  const configRef = React.useRef(config);
+  configRef.current = config;
   const [failedAtTime, setFailedAtTime] = React.useState(0);
   const [reconnectingAttempt, setReconnectingAttempt] = React.useState<number | null>(null);
   const [retryNonce, setRetryNonce] = React.useState(0);
@@ -308,7 +312,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         objectUrlToRevoke = objUrl;
         setResolvedUrl(objUrl);
       } else {
-        setResolvedUrl(decorateStreamUrl(entry.streamUrl, config));
+        setResolvedUrl(decorateStreamUrl(entry.streamUrl, configRef.current));
       }
     })().catch((err) => {
       if (!cancelled) {
@@ -325,7 +329,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         retryTimerRef.current = null;
       }
     };
-  }, [entry.id, entry.streamUrl, config.gdriveApiKey, config.gdriveOAuthToken]);
+  }, [entry.id, entry.streamUrl]);
 
   const triggerReconnect = React.useCallback((seekTo: number, attemptNum?: number) => {
     pendingSeekTimeRef.current = seekTo > 0.5 ? seekTo : null;
@@ -1314,6 +1318,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
 
           if (entryIdRef.current !== currentEntryId) return;
+
+          // If signed-in OAuth token returned 401, attempt silent refresh and resume cleanly
+          if (probeStatus === 401 && onRefreshOAuth && configRef.current.gdriveAuthUser && retryCountRef.current < 2) {
+            retryCountRef.current += 1;
+            const freshToken = await onRefreshOAuth(configRef.current.gdriveOAuthToken);
+            if (entryIdRef.current !== currentEntryId) return;
+            if (freshToken) {
+              setResolvedUrl(
+                decorateStreamUrl(entry.streamUrl, { ...configRef.current, gdriveOAuthToken: freshToken }),
+              );
+              triggerReconnect(resumeAt, retryCountRef.current);
+              return;
+            }
+          }
 
           // Do not auto-retry hard client/permission errors (400-404) or files whose bytes streamed 200/206 but codec is unsupported
           const hardClientError = probeStatus >= 400 && probeStatus < 500;

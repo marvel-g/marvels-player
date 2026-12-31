@@ -82,8 +82,33 @@ public class LocalMediaServer {
     private final Context context;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final Map<String, ResolvedDownload> driveCache = new ConcurrentHashMap<>();
+    private volatile String activeOAuthToken = "";
+    private volatile long activeOAuthExpiresAt = 0L;
     private ServerSocket serverSocket;
     private volatile boolean running = false;
+
+    public void setOAuthSession(String token, long expiresAt) {
+        this.activeOAuthToken = token != null ? token.trim() : "";
+        this.activeOAuthExpiresAt = expiresAt;
+    }
+
+    public void clearOAuthSession() {
+        this.activeOAuthToken = "";
+        this.activeOAuthExpiresAt = 0L;
+    }
+
+    private String resolveOAuthToken(Map<String, String> headers, Map<String, String> query) {
+        String explicit = query != null
+            ? headerOrQuery(headers, query, "x-gdrive-oauth-token", "oauthToken")
+            : headerOrEmpty(headers, "x-gdrive-oauth-token");
+        String live = activeOAuthToken;
+        if (!live.isEmpty() && (activeOAuthExpiresAt == 0L || activeOAuthExpiresAt > System.currentTimeMillis() + 30_000L)) {
+            if (explicit.isEmpty() || !explicit.equals(live)) {
+                return live;
+            }
+        }
+        return !explicit.isEmpty() ? explicit : live;
+    }
 
     public LocalMediaServer(Context context) {
         this.context = context.getApplicationContext();
@@ -362,6 +387,22 @@ public class LocalMediaServer {
             return;
         }
 
+        if ("/api/oauth/session".equals(path)) {
+            if ("POST".equals(method)) {
+                JSONObject reqBody = new JSONObject(new String(bodyBytes, StandardCharsets.UTF_8));
+                String tok = reqBody.optString("oauthToken", "");
+                long exp = reqBody.optLong("expiresAt", System.currentTimeMillis() + 55L * 60L * 1000L);
+                setOAuthSession(tok, exp);
+            } else if ("DELETE".equals(method)) {
+                clearOAuthSession();
+            }
+            JSONObject resp = new JSONObject();
+            resp.put("signedIn", !activeOAuthToken.isEmpty());
+            resp.put("expiresAt", activeOAuthExpiresAt);
+            sendJson(out, 200, resp.toString());
+            return;
+        }
+
         sendJsonError(out, 404, "Endpoint not found: " + path);
     }
 
@@ -379,7 +420,7 @@ public class LocalMediaServer {
         }
 
         String apiKey = headerOrEmpty(headers, "x-gdrive-api-key");
-        String oauthToken = headerOrEmpty(headers, "x-gdrive-oauth-token");
+        String oauthToken = resolveOAuthToken(headers, null);
 
         boolean looksLikeDrive = "gdrive".equals(kindHint) ||
             raw.contains("drive.google.com") ||
@@ -1031,7 +1072,7 @@ public class LocalMediaServer {
         }
 
         String apiKey = headerOrQuery(headers, query, "x-gdrive-api-key", "apiKey");
-        String oauthToken = headerOrQuery(headers, query, "x-gdrive-oauth-token", "oauthToken");
+        String oauthToken = resolveOAuthToken(headers, query);
 
         if (isSingle) {
             JSONObject single = fetchDriveSingleEntry(sourceId, folderId, apiKey, oauthToken);
@@ -1168,6 +1209,15 @@ public class LocalMediaServer {
 
                 HttpURLConnection conn = openConn(u.toString(), oauthToken, null);
                 if (!resourceKey.isEmpty()) conn.setRequestProperty("X-Goog-Drive-Resource-Keys", folderId + "/" + resourceKey);
+                if (conn.getResponseCode() == 401 && !oauthToken.isEmpty()) {
+                    conn.disconnect();
+                    String refreshed = MarvelMediaPlugin.refreshTokenSilentlyBlocking(oauthToken);
+                    if (!refreshed.isEmpty()) {
+                        oauthToken = refreshed;
+                        conn = openConn(u.toString(), oauthToken, null);
+                        if (!resourceKey.isEmpty()) conn.setRequestProperty("X-Goog-Drive-Resource-Keys", folderId + "/" + resourceKey);
+                    }
+                }
                 int code = conn.getResponseCode();
                 if (code != 200) {
                     throw new IOException("Google Drive API error (" + code + ")");
@@ -1496,7 +1546,7 @@ public class LocalMediaServer {
     private void handleGDriveStream(String fileId, Map<String, String> query, Map<String, String> headers, OutputStream out) throws Exception {
         String name = query.getOrDefault("name", "video.mp4");
         String apiKey = headerOrQuery(headers, query, "x-gdrive-api-key", "apiKey");
-        String oauthToken = headerOrQuery(headers, query, "x-gdrive-oauth-token", "oauthToken");
+        String oauthToken = resolveOAuthToken(headers, query);
         String rangeHeader = normalizeDriveRange(headers.get("range"));
 
         Exception lastErr = null;
@@ -1514,6 +1564,14 @@ public class LocalMediaServer {
                 int status = conn.getResponseCode();
                 String ct = conn.getContentType();
                 boolean badHtml = ct != null && ct.toLowerCase(Locale.US).contains("text/html") && status < 400;
+                if (status == 401 && !oauthToken.isEmpty() && attempt == 0) {
+                    conn.disconnect();
+                    String refreshed = MarvelMediaPlugin.refreshTokenSilentlyBlocking(oauthToken);
+                    if (!refreshed.isEmpty()) {
+                        oauthToken = refreshed;
+                    }
+                    continue;
+                }
                 if ((status == 401 || status == 403 || status >= 500 || badHtml) && attempt == 0) {
                     conn.disconnect();
                     driveCache.remove(fileId);
@@ -1549,7 +1607,7 @@ public class LocalMediaServer {
     private void handleGDriveSubtitle(String fileId, Map<String, String> query, Map<String, String> headers, OutputStream out) throws Exception {
         String name = query.getOrDefault("name", "subtitle.srt");
         String apiKey = headerOrQuery(headers, query, "x-gdrive-api-key", "apiKey");
-        String oauthToken = headerOrQuery(headers, query, "x-gdrive-oauth-token", "oauthToken");
+        String oauthToken = resolveOAuthToken(headers, query);
 
         HttpURLConnection conn;
         if (!apiKey.isEmpty() || !oauthToken.isEmpty()) {
