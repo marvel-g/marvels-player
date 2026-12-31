@@ -1,0 +1,313 @@
+package com.marvel.player;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.DocumentsContract;
+
+import androidx.activity.result.ActivityResult;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+@CapacitorPlugin(name = "MarvelMedia")
+public class MarvelMediaPlugin extends Plugin {
+    private static LocalMediaServer sharedServer;
+
+    public static void setServer(LocalMediaServer server) {
+        sharedServer = server;
+    }
+
+    @PluginMethod
+    public void pickFolder(PluginCall call) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION |
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION |
+            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+        );
+        startActivityForResult(call, intent, "onFolderPicked");
+    }
+
+    @ActivityCallback
+    private void onFolderPicked(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            call.reject("Folder selection cancelled");
+            return;
+        }
+        Uri treeUri = result.getData().getData();
+        if (treeUri == null) {
+            call.reject("No folder URI returned");
+            return;
+        }
+
+        try {
+            int flags = result.getData().getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            if (flags == 0) flags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            getContext().getContentResolver().takePersistableUriPermission(treeUri, flags);
+        } catch (Exception ignored) {}
+
+        String displayName = resolveTreeDisplayName(treeUri);
+        String customName = call.getString("name", "");
+        String finalName = (customName != null && !customName.trim().isEmpty()) ? customName.trim() : displayName;
+
+        try {
+            String uriStr = treeUri.toString();
+            JSONObject source = new JSONObject();
+            source.put("id", "local:" + uriStr);
+            source.put("name", finalName);
+            source.put("kind", "local-path");
+            source.put("target", uriStr);
+            source.put("rawInput", uriStr);
+            source.put("addedAt", System.currentTimeMillis());
+            source.put("subtitle", "Android Folder");
+
+            JSONArray all = sharedServer != null ? sharedServer.addOrUpdateSource(source) : new JSONArray().put(source);
+
+            JSObject ret = new JSObject();
+            ret.put("source", JSObject.fromJSONObject(source));
+            ret.put("sources", new com.getcapacitor.JSArray(all.toString()));
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Failed to register folder: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void requestStoragePermission(PluginCall call) {
+        String perm = Build.VERSION.SDK_INT >= 33
+            ? Manifest.permission.READ_MEDIA_VIDEO
+            : Manifest.permission.READ_EXTERNAL_STORAGE;
+
+        if (ContextCompat.checkSelfPermission(getContext(), perm) == PackageManager.PERMISSION_GRANTED) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
+        }
+
+        ActivityCompat.requestPermissions(getActivity(), new String[]{perm}, 1042);
+        JSObject ret = new JSObject();
+        ret.put("granted", false);
+        ret.put("requested", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void installOtaUpdate(PluginCall call) {
+        String bundleUrl = call.getString("bundleUrl", "");
+        String apkUrl = call.getString("apkUrl", "");
+        int buildNumber = call.getInt("buildNumber", 0);
+        boolean forceApk = Boolean.TRUE.equals(call.getBoolean("forceApk", false));
+
+        new Thread(() -> {
+            try {
+                if (!forceApk && bundleUrl != null && !bundleUrl.isEmpty()) {
+                    File otaRoot = new File(getContext().getFilesDir(), "ota_bundles/build_" + buildNumber);
+                    deleteRecursive(otaRoot);
+                    if (!otaRoot.mkdirs() && !otaRoot.exists()) {
+                        throw new IOException("Cannot create OTA bundle directory");
+                    }
+
+                    downloadAndUnzip(bundleUrl, otaRoot);
+
+                    File serveDir = findIndexRoot(otaRoot);
+                    if (serveDir == null) {
+                        throw new IOException("Downloaded OTA bundle is missing index.html");
+                    }
+
+                    SharedPreferences prefs = getContext().getSharedPreferences(
+                        com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME,
+                        Context.MODE_PRIVATE
+                    );
+                    prefs.edit()
+                        .putString(com.getcapacitor.plugin.WebView.CAP_SERVER_PATH, serveDir.getAbsolutePath())
+                        .apply();
+
+                    if (getActivity() != null && getBridge() != null) {
+                        getActivity().runOnUiThread(() -> {
+                            getBridge().setServerBasePath(serveDir.getAbsolutePath());
+                        });
+                    }
+
+                    JSObject ret = new JSObject();
+                    ret.put("applied", true);
+                    ret.put("mode", "bundle");
+                    call.resolve(ret);
+                    return;
+                }
+
+                if (apkUrl == null || apkUrl.isEmpty()) {
+                    call.reject("No update package URL found in release");
+                    return;
+                }
+
+                File cacheDir = new File(getContext().getCacheDir(), "ota");
+                if (!cacheDir.exists()) cacheDir.mkdirs();
+                File apkFile = new File(cacheDir, "Marvels-Player-update.apk");
+                downloadFile(apkUrl, apkFile);
+
+                Uri apkUri = FileProvider.getUriForFile(
+                    getContext(),
+                    getContext().getPackageName() + ".fileprovider",
+                    apkFile
+                );
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(installIntent);
+
+                JSObject ret = new JSObject();
+                ret.put("applied", true);
+                ret.put("mode", "apk");
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("Update failed: " + e.getMessage());
+            }
+        }, "MarvelOtaInstaller").start();
+    }
+
+    private HttpURLConnection openFollowRedirects(String urlStr) throws IOException {
+        String current = urlStr;
+        for (int i = 0; i < 6; i++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(60000);
+            conn.setRequestProperty("User-Agent", "MarvelsPlayer/1.0");
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) throw new IOException("Empty redirect location");
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            if (code >= 400) {
+                conn.disconnect();
+                throw new IOException("Download failed (HTTP " + code + ")");
+            }
+            return conn;
+        }
+        throw new IOException("Too many redirects");
+    }
+
+    private void downloadFile(String urlStr, File outFile) throws IOException {
+        HttpURLConnection conn = openFollowRedirects(urlStr);
+        try (InputStream is = new BufferedInputStream(conn.getInputStream());
+             FileOutputStream fos = new FileOutputStream(outFile)) {
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = is.read(buf)) >= 0) {
+                fos.write(buf, 0, n);
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private void downloadAndUnzip(String urlStr, File destDir) throws IOException {
+        HttpURLConnection conn = openFollowRedirects(urlStr);
+        String baseCanonical = destDir.getCanonicalPath();
+        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(conn.getInputStream()))) {
+            ZipEntry entry;
+            byte[] buf = new byte[32768];
+            while ((entry = zis.getNextEntry()) != null) {
+                File outFile = new File(destDir, entry.getName());
+                String outCanonical = outFile.getCanonicalPath();
+                if (!outCanonical.equals(baseCanonical) && !outCanonical.startsWith(baseCanonical + File.separator)) {
+                    throw new IOException("Blocked unsafe zip entry: " + entry.getName());
+                }
+                if (entry.isDirectory()) {
+                    outFile.mkdirs();
+                } else {
+                    File parent = outFile.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        int n;
+                        while ((n = zis.read(buf)) >= 0) {
+                            fos.write(buf, 0, n);
+                        }
+                    }
+                }
+                zis.closeEntry();
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private File findIndexRoot(File dir) {
+        if (new File(dir, "index.html").exists()) return dir;
+        File distSub = new File(dir, "dist");
+        if (new File(distSub, "index.html").exists()) return distSub;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File c : children) {
+                if (c.isDirectory() && new File(c, "index.html").exists()) return c;
+            }
+        }
+        return null;
+    }
+
+    private void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        File[] children = f.listFiles();
+        if (children != null) {
+            for (File c : children) deleteRecursive(c);
+        }
+        f.delete();
+    }
+
+    private String resolveTreeDisplayName(Uri treeUri) {
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+            try (Cursor c = getContext().getContentResolver().query(
+                docUri,
+                new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                null, null, null
+            )) {
+                if (c != null && c.moveToFirst()) {
+                    String n = c.getString(0);
+                    if (n != null && !n.trim().isEmpty()) return n;
+                }
+            }
+            if (docId != null && docId.contains(":")) {
+                String after = docId.substring(docId.indexOf(':') + 1);
+                if (!after.isEmpty()) {
+                    int slash = after.lastIndexOf('/');
+                    return slash >= 0 ? after.substring(slash + 1) : after;
+                }
+            }
+        } catch (Exception ignored) {}
+        return "Android Folder";
+    }
+}
