@@ -503,7 +503,19 @@ function organizeDriveEntries(
   };
 }
 
-const MAX_GDRIVE_CHUNK_BYTES = 6 * 1024 * 1024;
+const MAX_GDRIVE_CHUNK_BYTES = 32 * 1024 * 1024;
+
+class DriveQuotaError extends Error {
+  readonly statusCode = 429;
+  readonly code = 'GDRIVE_QUOTA_EXCEEDED';
+  readonly previewUrl: string;
+
+  constructor(message: string, fileId: string) {
+    super(message);
+    this.name = 'DriveQuotaError';
+    this.previewUrl = `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`;
+  }
+}
 
 function normalizeDriveRange(rangeHeader?: string): string | undefined {
   if (!rangeHeader) return undefined;
@@ -618,7 +630,7 @@ async function resolvePublicDownloadRequest(
       downloadUrlCache.set(fileId, {
         url: first.finalUrl || initialUrl,
         cookieHeader: first.cookieHeader || undefined,
-        expiresAt: Date.now() + 5 * 60 * 1000,
+        expiresAt: Date.now() + 10 * 60 * 1000,
       });
     }
     return firstResp;
@@ -648,7 +660,7 @@ async function resolvePublicDownloadRequest(
     downloadUrlCache.set(fileId, {
       url: actionUrl.toString(),
       cookieHeader: cookieHeader || undefined,
-      expiresAt: Date.now() + 5 * 60 * 1000,
+      expiresAt: Date.now() + 10 * 60 * 1000,
     });
 
     const { response } = await fetchFollowRedirectsWithCookies(actionUrl.toString(), confirmedHeaders, cookieHeader);
@@ -670,6 +682,9 @@ async function resolvePublicDownloadRequest(
   const captionMatch = html.match(/<p[^>]*class="uc-error-caption"[^>]*>([\s\S]*?)<\/p>/i);
   if (captionMatch) {
     const caption = decodeHtmlEntities(captionMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    if (/can't view or download|too many users|quota/i.test(caption)) {
+      throw new DriveQuotaError(`Google Drive error: ${caption}`, fileId);
+    }
     throw new Error(`Google Drive error: ${caption}`);
   }
 
@@ -714,6 +729,9 @@ export async function streamDriveVideo(
       }
       break;
     } catch (err) {
+      if (err instanceof DriveQuotaError) {
+        throw err;
+      }
       lastErr = err;
       downloadUrlCache.delete(fileId);
       if (attempt === 0) {

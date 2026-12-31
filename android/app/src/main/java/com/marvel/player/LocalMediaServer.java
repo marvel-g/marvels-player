@@ -1479,7 +1479,15 @@ public class LocalMediaServer {
         }
     }
 
-    private static final long MAX_GDRIVE_CHUNK_BYTES = 6L * 1024L * 1024L;
+    private static final long MAX_GDRIVE_CHUNK_BYTES = 32L * 1024L * 1024L;
+
+    private static class DriveQuotaException extends IOException {
+        final String previewUrl;
+        DriveQuotaException(String message, String fileId) {
+            super(message);
+            this.previewUrl = "https://drive.google.com/file/d/" + urlEncode(fileId) + "/preview";
+        }
+    }
 
     private static String normalizeDriveRange(String rangeHeader) {
         if (rangeHeader == null || rangeHeader.isEmpty()) return null;
@@ -1527,6 +1535,15 @@ public class LocalMediaServer {
                     continue;
                 }
                 break;
+            } catch (DriveQuotaException dq) {
+                if (conn != null) conn.disconnect();
+                driveCache.remove(fileId);
+                JSONObject errJson = new JSONObject();
+                errJson.put("error", dq.getMessage());
+                errJson.put("code", "GDRIVE_QUOTA_EXCEEDED");
+                errJson.put("previewUrl", dq.previewUrl);
+                sendJson(out, 429, errJson.toString());
+                return;
             } catch (Exception ex) {
                 lastErr = ex;
                 if (conn != null) conn.disconnect();
@@ -1577,7 +1594,7 @@ public class LocalMediaServer {
         String ct = first.getContentType();
         if (ct == null || !ct.toLowerCase(Locale.US).contains("text/html")) {
             if (first.getResponseCode() < 400) {
-                driveCache.put(fileId, new ResolvedDownload(first.getURL().toString(), null, System.currentTimeMillis() + 300_000));
+                driveCache.put(fileId, new ResolvedDownload(first.getURL().toString(), null, System.currentTimeMillis() + 600_000));
             }
             return first;
         }
@@ -1605,13 +1622,17 @@ public class LocalMediaServer {
                 sep = '&';
             }
             String confirmedUrl = action.toString();
-            driveCache.put(fileId, new ResolvedDownload(confirmedUrl, cookieStr, System.currentTimeMillis() + 300_000));
+            driveCache.put(fileId, new ResolvedDownload(confirmedUrl, cookieStr, System.currentTimeMillis() + 600_000));
             return openConnFollowAll(confirmedUrl, "", cookieStr, rangeHeader);
         }
 
         Matcher errM = Pattern.compile("<p[^>]*class=\"uc-error-caption\"[^>]*>([\\s\\S]*?)</p>", Pattern.CASE_INSENSITIVE).matcher(html);
         if (errM.find()) {
             String caption = decodeHtml(errM.group(1).replaceAll("<[^>]+>", " ").replaceAll("\\s+", " ").trim());
+            String low = caption.toLowerCase(Locale.US);
+            if (low.contains("can't view or download") || low.contains("too many users") || low.contains("quota")) {
+                throw new DriveQuotaException("Google Drive error: " + caption, fileId);
+            }
             throw new IOException("Google Drive error: " + caption);
         }
 

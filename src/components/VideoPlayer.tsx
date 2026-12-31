@@ -126,7 +126,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [webAudioActive, setWebAudioActive] = React.useState(false);
 
   const [resolvedUrl, setResolvedUrl] = React.useState('');
+  const [drivePreviewUrl, setDrivePreviewUrl] = React.useState<string | null>(null);
   const [videoError, setVideoError] = React.useState<string | null>(null);
+  const entryIdRef = React.useRef(entry.id);
+  entryIdRef.current = entry.id;
   const [failedAtTime, setFailedAtTime] = React.useState(0);
   const [reconnectingAttempt, setReconnectingAttempt] = React.useState<number | null>(null);
   const [retryNonce, setRetryNonce] = React.useState(0);
@@ -276,6 +279,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       retryTimerRef.current = null;
     }
     setVideoError(null);
+    setDrivePreviewUrl(null);
     setFailedAtTime(0);
     setReconnectingAttempt(null);
     setRetryNonce(0);
@@ -325,6 +329,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const triggerReconnect = React.useCallback((seekTo: number, attemptNum?: number) => {
     pendingSeekTimeRef.current = seekTo > 0.5 ? seekTo : null;
+    setDrivePreviewUrl(null);
     setVideoError(null);
     setIsBuffering(true);
     setReconnectingAttempt(attemptNum ?? null);
@@ -1248,13 +1253,58 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             setUpNextCountdown(5);
           }
         }}
-        onError={(e) => {
+        onError={async (e) => {
+          const currentEntryId = entry.id;
           const mediaErr = e.currentTarget.error;
           const errCode = mediaErr?.code;
           const resumeAt = Math.max(lastValidTimeRef.current, currentTime);
 
+          // Probe HTTP stream error body to detect Google Drive quota lock or exact upstream error
+          let serverErrorMsg: string | null = null;
+          let probeStatus = 0;
+          if (resolvedUrl && !resolvedUrl.startsWith('blob:') && !resolvedUrl.toLowerCase().includes('.m3u8')) {
+            try {
+              const probe = await fetch(resolvedUrl, { headers: { Range: 'bytes=0-1' } });
+              probeStatus = probe.status;
+              if (!probe.ok && probe.status !== 206) {
+                const payload = (await probe.json().catch(() => null)) as {
+                  error?: string;
+                  code?: string;
+                  previewUrl?: string;
+                } | null;
+                if (entryIdRef.current !== currentEntryId) return;
+                if (payload?.error) serverErrorMsg = payload.error;
+                const isQuota =
+                  probe.status === 429 ||
+                  payload?.code === 'GDRIVE_QUOTA_EXCEEDED' ||
+                  Boolean(payload?.error && /can't view or download|too many users|quota/i.test(payload.error));
+                if (isQuota && entry.sourceKind === 'gdrive') {
+                  const fileId = entry.path || entry.id.replace(/^gdrive:/, '');
+                  const fallbackUrl =
+                    payload?.previewUrl ||
+                    `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`;
+                  setReconnectingAttempt(null);
+                  setIsBuffering(false);
+                  setVideoError(null);
+                  setDrivePreviewUrl(fallbackUrl);
+                  return;
+                }
+              } else {
+                await probe.body?.cancel().catch(() => {});
+              }
+            } catch {
+              // Network probe error; fall through to standard reconnect logic
+            }
+          }
+
+          if (entryIdRef.current !== currentEntryId) return;
+
+          // Do not auto-retry hard client/permission errors (400-404)
+          const hardClientError = probeStatus >= 400 && probeStatus < 500;
+
           // Auto-reconnect transient mid-stream drops or network errors up to 3 times
           if (
+            !hardClientError &&
             (hasLoadedMetadataRef.current || errCode === 2) &&
             retryCountRef.current < 3 &&
             resolvedUrl &&
@@ -1275,7 +1325,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           setIsBuffering(false);
           setFailedAtTime(resumeAt);
 
-          if (errCode === 2) {
+          if (serverErrorMsg) {
+            setVideoError(serverErrorMsg);
+          } else if (errCode === 2) {
             setVideoError(
               'Network connection or Google Drive stream was interrupted. Tap Retry to resume from your last position.',
             );
@@ -1296,6 +1348,61 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         }}
       />
+
+      {/* Google Drive Cloud Player Fallback (when direct download quota is exceeded) */}
+      {drivePreviewUrl && !isMini && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            background: '#050609',
+            zIndex: 26,
+            display: 'flex',
+            flexDirection: 'column',
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <iframe
+            src={drivePreviewUrl}
+            title={entry.name}
+            allow="autoplay; fullscreen; encrypted-media"
+            allowFullScreen
+            style={{ width: '100%', height: '100%', border: 0, flex: 1 }}
+          />
+          <div
+            className="glass-panel"
+            style={{
+              position: 'absolute',
+              top: 64,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              padding: '5px 12px',
+              borderRadius: 999,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              fontSize: 11.5,
+              zIndex: 35,
+              maxWidth: 'calc(100vw - 24px)',
+            }}
+          >
+            <span style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              Drive Cloud Player (direct download quota limit hit)
+            </span>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '4px 9px', fontSize: 11 }}
+              onClick={() => {
+                retryCountRef.current = 0;
+                triggerReconnect(0);
+              }}
+            >
+              Retry Direct
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Reconnecting Toast */}
       {reconnectingAttempt !== null && !videoError && !isMini && (
@@ -1359,7 +1466,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
 
       {/* Buffering Spinner */}
-      {isBuffering && !videoError && (
+      {isBuffering && !videoError && !drivePreviewUrl && (
         <div
           style={{
             position: 'absolute',
@@ -1628,7 +1735,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
 
           {/* Center Rewind / Play-Pause / Forward Quick Overlay when controls are visible */}
-          {(controlsVisible || !isPlaying) && !isBuffering && !videoError && !activeDrawer && (
+          {(controlsVisible || !isPlaying) && !isBuffering && !videoError && !activeDrawer && !drivePreviewUrl && (
             <div
               style={{
                 position: 'absolute',
@@ -1905,6 +2012,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           />
 
           {/* Bottom Gradient Control Bar */}
+          {!drivePreviewUrl && (
           <div
             style={{
               position: 'absolute',
@@ -2238,6 +2346,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </div>
             </div>
           </div>
+          )}
         </>
       )}
     </div>

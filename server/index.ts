@@ -279,7 +279,13 @@ app.get('/api/gdrive/stream/:fileId', async (req, res) => {
     await streamDriveVideo(req, res, fileId, name, auth);
   } catch (err) {
     if (!res.headersSent) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Drive stream error' });
+      const e = err as Error & { statusCode?: number; code?: string; previewUrl?: string };
+      const status = typeof e?.statusCode === 'number' ? e.statusCode : 500;
+      res.status(status).json({
+        error: e instanceof Error ? e.message : 'Drive stream error',
+        ...(e?.code ? { code: e.code } : {}),
+        ...(e?.previewUrl ? { previewUrl: e.previewUrl } : {}),
+      });
     }
   }
 });
