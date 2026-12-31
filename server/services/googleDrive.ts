@@ -298,8 +298,8 @@ async function listDriveFolderPublic(
     // Fall through to embeddedfolderview
   }
 
-  // Strategy 2: Parse embeddedfolderview (works cleanly for public folders)
-  if (parsedEntries.length === 0) {
+  // Strategy 2: Parse embeddedfolderview (loads ALL items, bypassing Drive's 50-item _DRIVE_ivd SSR cap)
+  if (parsedEntries.length === 0 || seenIds.size >= 45) {
     const embeddedUrl = `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}${
       resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : ''
     }#list`;
@@ -311,6 +311,9 @@ async function listDriveFolderPublic(
     });
 
     if (!resp.ok) {
+      if (parsedEntries.length > 0) {
+        return organizeDriveEntries(sourceId, folderId, parsedEntries);
+      }
       if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
         throw new Error(
           `Cannot access Google Drive folder (${resp.status}). Make sure the link is shared as "Anyone with the link", or add a Google Drive API Key / OAuth token in Settings.`,
@@ -323,6 +326,7 @@ async function listDriveFolderPublic(
     const hasData = html.includes('flip-entry') || html.includes('_DRIVE_ivd');
     if (
       !hasData &&
+      parsedEntries.length === 0 &&
       (html.includes('accounts.google.com/ServiceLogin') ||
         html.includes('You need access') ||
         html.includes('Request access'))

@@ -94,7 +94,7 @@ jobs:
             const manifest = {
               version,
               buildNumber,
-              minNativeVersion: 4,
+              minNativeVersion: 5,
               notes: process.env.NOTES,
               publishedAt: new Date().toISOString(),
               bundleUrl: `https://github.com/${repo}/releases/download/v${version}/ota-bundle.zip`,

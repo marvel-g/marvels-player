@@ -1144,29 +1144,41 @@ public class LocalMediaServer {
                 Log.d(TAG, "Folder page parse note: " + e.getMessage());
             }
 
-            // Strategy 2: Fetch embeddedfolderview if Strategy 1 found no entries (or to catch additional entries)
-            if (folders.isEmpty() && videos.isEmpty() && subs.isEmpty()) {
+            // Strategy 2: Fetch embeddedfolderview when Strategy 1 found no entries OR hit Drive's 50-item _DRIVE_ivd cap
+            int ivdCount = folders.size() + videos.size() + subs.size();
+            if (ivdCount == 0 || seenIds.size() >= 45) {
                 String embeddedUrl = "https://drive.google.com/embeddedfolderview?id=" + urlEncode(folderId) +
                     (resourceKey.isEmpty() ? "" : "&resourcekey=" + urlEncode(resourceKey)) + "#list";
                 HttpURLConnection conn = openConn(embeddedUrl, "", null);
                 int code = conn.getResponseCode();
                 String finalUrl = conn.getURL() != null ? conn.getURL().toString() : "";
                 if (finalUrl.contains("accounts.google.com")) {
-                    throw new IOException("This Google Drive folder is private or requires Google sign-in. Set sharing to 'Anyone with the link' or configure Drive API credentials in Settings.");
-                }
-                if (code == 200) {
+                    if (ivdCount == 0) {
+                        throw new IOException("This Google Drive folder is private or requires Google sign-in. Set sharing to 'Anyone with the link' or configure Drive API credentials in Settings.");
+                    }
+                } else if (code == 200) {
                     String html = readAllUtf8(conn.getInputStream());
                     if (isDrivePrivateHtml(html)) {
-                        throw new IOException("This Google Drive folder is private. Set sharing to 'Anyone with the link' or add API credentials in Settings.");
+                        if (ivdCount == 0) {
+                            throw new IOException("This Google Drive folder is private. Set sharing to 'Anyone with the link' or add API credentials in Settings.");
+                        }
+                    } else {
+                        parseEmbeddedFolderViewHtml(html, sourceId, folderId, seenIds, folders, videos, subs);
                     }
-                    parseEmbeddedFolderViewHtml(html, sourceId, folderId, seenIds, folders, videos, subs);
-                } else if (sawAuthWall || code == 401 || code == 403) {
-                    throw new IOException("Cannot access Google Drive folder (" + code + "). Make sure sharing is set to 'Anyone with the link', or configure Drive credentials in Settings.");
-                } else if (folderStatus != 200) {
-                    throw new IOException("Cannot access Google Drive folder (HTTP " + code + "). Check that the link is valid and shared.");
+                } else if (ivdCount == 0) {
+                    if (sawAuthWall || code == 401 || code == 403) {
+                        throw new IOException("Cannot access Google Drive folder (" + code + "). Make sure sharing is set to 'Anyone with the link', or configure Drive credentials in Settings.");
+                    } else if (folderStatus != 200) {
+                        throw new IOException("Cannot access Google Drive folder (HTTP " + code + "). Check that the link is valid and shared.");
+                    }
                 }
             }
         }
+
+        java.util.Comparator<JSONObject> byName = (a, b) ->
+            a.optString("name", "").compareToIgnoreCase(b.optString("name", ""));
+        folders.sort(byName);
+        videos.sort(byName);
 
         JSONArray allSubs = new JSONArray();
         for (JSONObject s : subs) allSubs.put(s);
