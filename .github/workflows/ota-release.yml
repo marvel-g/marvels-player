@@ -57,19 +57,22 @@ jobs:
           KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n\t ' | base64 -d > "${GITHUB_WORKSPACE}/android/app/ota-debug.keystore"
             mkdir -p ~/.android
-            printf '%s' "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            cp "${GITHUB_WORKSPACE}/android/app/ota-debug.keystore" ~/.android/debug.keystore
           fi
 
       - name: Sync Capacitor Android & build APK
         env:
           OTA_BUILD: ${{ steps.build_ota.outputs.build }}
           VITE_APP_VERSION: ${{ steps.build_ota.outputs.version }}
+          OTA_KEYSTORE_PATH: ${{ github.workspace }}/android/app/ota-debug.keystore
         run: |
           npx cap sync android
           chmod +x android/gradlew
           cd android && ./gradlew assembleDebug --no-daemon
           cp app/build/outputs/apk/debug/app-debug.apk ../Marvels-Player.apk
+          rm -f app/ota-debug.keystore
 
       - name: Generate ota-manifest.json
         env:
